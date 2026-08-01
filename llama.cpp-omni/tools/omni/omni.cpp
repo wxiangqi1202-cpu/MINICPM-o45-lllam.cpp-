@@ -2145,7 +2145,19 @@ bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts
         int hs = ctx_omni->head_code_hidden_size;       // 768
         int nat = ctx_omni->head_code_num_audio_tokens;  // 6562
 
-        ctx_omni->head_code_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
+        // 使用 CANN0 (NPU 0) 后端加速 head_code matmul
+        auto * cann0_dev = ggml_backend_dev_by_name("CANN0");
+        if (cann0_dev) {
+            ctx_omni->head_code_backend = ggml_backend_dev_init(cann0_dev, nullptr);
+            if (ctx_omni->head_code_backend) {
+                print_with_timestamp("TTS: head_code backend = %s\n", ggml_backend_name(ctx_omni->head_code_backend));
+            }
+        }
+        if (!ctx_omni->head_code_backend) {
+            ctx_omni->head_code_backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, NULL);
+            print_with_timestamp("TTS: head_code fallback to CPU, backend = %s\n",
+                                 ctx_omni->head_code_backend ? ggml_backend_name(ctx_omni->head_code_backend) : "NULL");
+        }
         if (ctx_omni->head_code_backend) {
             size_t ctx_size = ggml_tensor_overhead() * 5 + ggml_graph_overhead();
             struct ggml_init_params gparams = { ctx_size, nullptr, true };
@@ -3184,18 +3196,13 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     }
     
     // 1. 获取TTS模型的最后一个位置的hidden state
-    // hidden_state shape: (hidden_size=768,)
-    if (token_index_in_chunk == 0) {
-        print_with_timestamp("TTS sample: step1 get_embeddings (n_past=%d)\n", *n_past_tts);
-    }
+    auto _ts0 = std::chrono::high_resolution_clock::now();
     const float * hidden_state = llama_get_embeddings_ith(ctx_omni->ctx_tts_llama, -1);
     if (hidden_state == nullptr) {
         LOG_ERR("TTS: failed to get hidden state from TTS model (n_past=%d)\n", *n_past_tts);
         return 0;
     }
-    if (token_index_in_chunk == 0) {
-        print_with_timestamp("TTS sample: step1 done, hidden_state OK\n");
-    }
+    auto _ts1 = std::chrono::high_resolution_clock::now();
     
     // Debug: Save hidden states to file for Python comparison
     if (logits_debug_dir != nullptr) {
@@ -3217,27 +3224,27 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     
     // 3. 使用head_code层计算audio token的logits
     // logits = hidden_state @ head_code_weight
-    // hidden_state: (768,), head_code_weight: [6562, 768] (转置后存储) -> logits: (6562,)
     std::vector<float> audio_logits(num_audio_tokens, 0.0f);
-    const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
-    // ⚡ 优化：head_code_weight已转置为[6562, 768]，每行连续存储
-    // 连续内存访问，cache友好
-    if (token_index_in_chunk == 0) {
-        print_with_timestamp("TTS sample: step2 head_code matmul start\n");
-    }
-    for (int i = 0; i < num_audio_tokens; ++i) {
-        const float * row = head_code_w + i * hidden_size;
-        float sum = 0.0f;
-        for (int j = 0; j < hidden_size; ++j) {
-            sum += hidden_state[j] * row[j];
+    if (ctx_omni->head_code_gctx && ctx_omni->head_code_backend && ctx_omni->head_code_buf) {
+        // NPU/CANN 加速路径：ggml_mul_mat on NPU
+        ggml_backend_tensor_set(ctx_omni->head_code_t_input, hidden_state, 0, hidden_size * sizeof(float));
+        ggml_backend_graph_compute(ctx_omni->head_code_backend, ctx_omni->head_code_gf);
+        ggml_backend_tensor_get(ctx_omni->head_code_t_output, audio_logits.data(), 0, num_audio_tokens * sizeof(float));
+    } else {
+        // CPU fallback: 朴素循环
+        const float * head_code_w = ctx_omni->head_code_weight;
+        for (int i = 0; i < num_audio_tokens; ++i) {
+            const float * row = head_code_w + i * hidden_size;
+            float sum = 0.0f;
+            for (int j = 0; j < hidden_size; ++j) {
+                sum += hidden_state[j] * row[j];
+            }
+            audio_logits[i] = sum;
         }
-        audio_logits[i] = sum;
     }
-    if (token_index_in_chunk == 0) {
-        print_with_timestamp("TTS sample: step2 head_code matmul done\n");
-    }
+    auto _ts2 = std::chrono::high_resolution_clock::now();
     
     int eos_relative_idx = num_audio_tokens - 1;  // EOS token relative index: 6561
     
@@ -3386,14 +3393,10 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
     int eos_relative_idx_check = num_audio_tokens - 1;  // EOS token relative index: 6561
     bool is_eos = (relative_idx == eos_relative_idx_check);
     
-    // 🔧 [与 Python 对齐] EOS prefill 逻辑：
-    // Python 中 EOS token 不会被加入 all_generated_tokens，所以下一轮不会 forward 进 TTS
-    // C++ 中需要显式控制：
-    //   - 非 final chunk：采样到 EOS 时不 prefill，直接返回（让调用方知道已结束）
-    //   - final chunk：整个生成结束，prefill EOS（如果需要的话，保持状态一致性）
+    auto _ts3 = std::chrono::high_resolution_clock::now();
+    
+    // 🔧 [与 Python 对齐] EOS prefill 逻辑
     if (ctx_omni->duplex_mode && is_eos && !is_final_text_chunk) {
-        // 非 final chunk 采样到 EOS，不 prefill，直接返回
-        // 这样 TTS 模型的 KV cache 不会包含 EOS，下一个 chunk 可以继续使用
         return id;
     }
     
@@ -3438,6 +3441,22 @@ llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context *
         if (!eval_tokens_tts(ctx_omni, params, tokens, 1, n_past_tts)) {
             LOG_ERR("TTS: failed to decode audio token ID (token may exceed vocab size)\n");
             return 0;
+        }
+    }
+    auto _ts4 = std::chrono::high_resolution_clock::now();
+    
+    // [TTS_OP_PROF] 打印算子级耗时（前 30 个 token）
+    {
+        static int _op_prof_count = 0;
+        if (_op_prof_count < 30) {
+            double ms_embed = std::chrono::duration<double, std::milli>(_ts1 - _ts0).count();
+            double ms_matmul = std::chrono::duration<double, std::milli>(_ts2 - _ts1).count();
+            double ms_sample = std::chrono::duration<double, std::milli>(_ts3 - _ts2).count();
+            double ms_npu    = std::chrono::duration<double, std::milli>(_ts4 - _ts3).count();
+            double ms_total  = std::chrono::duration<double, std::milli>(_ts4 - _ts0).count();
+            print_with_timestamp("[TTS_OP_PROF] #%d embed=%.2f matmul=%.2f sample=%.2f npu_fwd=%.2f total=%.2fms\n",
+                                 _op_prof_count, ms_embed, ms_matmul, ms_sample, ms_npu, ms_total);
+            _op_prof_count++;
         }
     }
     
@@ -4125,9 +4144,19 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
     llama_numa_init(params->numa);
     
     llama_model_params model_params = common_model_params_to_llama(*params);
-    model_params.partial_load = true;  // TTS GGUF contains extra tensors (emb_code, head_code, projector_*) beyond standard llama
+    model_params.partial_load = true;
 
-    // 如果指定了override值(>=0)，使用它；否则保持与LLM相同的设置
+    // 将 TTS 模型加载到 CANN0 (NPU 0)，与 LLM (NPU 7) 分离
+    auto * cann0_dev = ggml_backend_dev_by_name("CANN0");
+    if (cann0_dev) {
+        static ggml_backend_dev_t tts_devices[] = { nullptr, nullptr };
+        tts_devices[0] = cann0_dev;
+        model_params.devices = tts_devices;
+        print_with_timestamp("TTS model: loading on CANN0 (NPU 0) for parallel execution with LLM\n");
+    } else {
+        print_with_timestamp("TTS model: CANN0 not found, falling back to default device\n");
+    }
+    
     if (n_gpu_layers_override >= 0) {
         model_params.n_gpu_layers = n_gpu_layers_override;
     }
@@ -4282,11 +4311,10 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         
         // TTS 模型使用独立的上下文参数
-        // 注意：TTS 模型可能需要不同的上下文大小和批处理大小
         llama_context_params tts_ctx_params = common_context_params_to_llama(*params);
-        // 如果 TTS 模型需要更小的上下文窗口，可以在这里调整
-        // 例如：tts_ctx_params.n_ctx = std::min(params->n_ctx, 2048); // 限制 TTS 上下文大小
-        tts_ctx_params.n_ctx = params->n_ctx;  // 暂时使用相同的 n_ctx，后续可以根据需要调整
+        // TTS 实际只用 ~200 token（condition + audio tokens），大幅减小 n_ctx 可减少
+        // KV cache 内存分配和 attention 计算量，显著提升 TTS per-token 速度
+        tts_ctx_params.n_ctx = 512;
         
         // [CANN优化] TTS 模型不需要 logits 输出 (vocab=158626, 每次D2H 634KB 浪费)
         // 手动用 head_code 计算 audio logits, 不需要 llama 的 logits
@@ -6440,7 +6468,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
 #ifdef GGML_USE_CANN
     {
         // TTS 模型与 LLM 在同一设备（CANN1 = NPU 7）
-        int tts_cann_device = 1;  // ASCEND_RT_VISIBLE_DEVICES=0,7 → CANN1=NPU7
+        int tts_cann_device = 0;  // TTS 移到 NPU 0，与 LLM (NPU 7) 并行
         size_t _free = 0, _total = 0;
         ggml_backend_cann_get_device_memory(tts_cann_device, &_free, &_total);
         print_with_timestamp("TTS thread (duplex): using CANN device %d (free=%zuMB / total=%zuMB)\n",
