@@ -10338,7 +10338,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 || token_type == OmniTokenType::EOS) {
                 local_is_end_of_turn           = true;
                 ctx_omni->current_turn_ended   = true;
-                ctx_omni->force_listen_after_turn_remaining = 5;
+                ctx_omni->force_listen_after_turn_remaining = 1;
                 print_with_timestamp("Duplex decode: turn_eos (type=%d), wait for chunk_eos\n",
                                      (int)token_type);
             } else if (token_type == OmniTokenType::LISTEN) {
