@@ -255,14 +255,11 @@ static bool is_end_token(struct omni_context * ctx, llama_token token) {
     OmniTokenType type = get_token_type(ctx, token);
     
     if (ctx->duplex_mode) {
-        // 双工模式:
-        // - chunk_eos/chunk_tts_eos: 结束当前 stream_decode 调用，Python server 管理多轮
-        // - listen: 结束当前发言段
-        // - turn_eos/tts_eos/eos: 在 stream_decode 内层循环中单独处理（设 llm_finish + is_end_of_turn）
         return 
-            type == OmniTokenType::LISTEN ||      // 双工模式下 <|listen|> 结束当前发言
-            type == OmniTokenType::CHUNK_EOS ||   // <|chunk_eos|> 结束当前 chunk
-            type == OmniTokenType::CHUNK_TTS_EOS; // <|chunk_tts_eos|> 结束当前 TTS chunk
+            type == OmniTokenType::LISTEN ||
+            type == OmniTokenType::CHUNK_EOS ||
+            type == OmniTokenType::CHUNK_TTS_EOS ||
+            type == OmniTokenType::TURN_EOS;
     } else {
         // 单工流式 TTS 模式: 
         // Python (ChunkPrefillChunkGenerate): terminators=["<|tts_eos|>", "<|im_end|>", "</s>"]
@@ -4261,6 +4258,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         params->sampling.penalty_repeat = 1.1f;
         params->sampling.penalty_last_n = 64;
     }
+    if (params->sampling.temp == 0.2f) {
+        params->sampling.temp = 0.1f;
+    }
     struct common_sampler * sampler = common_sampler_init(model, params->sampling);
     ctx_omni->ctx_llama = ctx_llama;
     ctx_omni->model = model;
@@ -6636,12 +6636,12 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     break;
                 }
             }
+            ctx_omni->tts_thread_info->processing.store(true);
             lock.unlock();
             ctx_omni->tts_thread_info->cv.notify_all();
             
             // 双工模式：如果有新数据，继续处理
-            // TTS has dequeued work — mark as processing (for WS handler drain sync)
-            ctx_omni->tts_thread_info->processing.store(true);
+            // (processing already set inside lock to prevent drain race)
             // 🔧 [关键诊断] 每次取出 LLMOut 后都打印状态
             // 🔧 [修复双工缺字问题] 使用 accumulated_is_end_of_turn 而非全局状态
             print_with_timestamp("TTS Duplex: after queue - speek_done=%d, llm_finish=%d, token_ids.size=%zu, is_end_of_turn=%d, llm_text.len=%zu\n",
@@ -9294,14 +9294,14 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
             delete t2w_out;
         }
         
+        if (!new_tokens.empty() || is_chunk_end || is_final) {
+            ctx_omni->t2w_thread_info->processing.store(true);
+        }
         lock.unlock();
         
         if (new_tokens.empty() && !is_chunk_end && !is_final) {
             continue;
         }
-        
-        // Mark T2W as actively processing (for WS handler drain synchronization)
-        ctx_omni->t2w_thread_info->processing.store(true);
 
         // 📌 [轮次切换检测] 使用 T2WOut 传入的 round_idx 判断，而不是直接读取 ctx_omni->simplex_round_idx
         // 原因：TTS 线程在发送 is_final 之前会递增 simplex_round_idx，导致竞态条件
@@ -10160,6 +10160,27 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // decode 开始时的 cache 长度（prefill 已完成写入，这里取值才准确）
     int decode_start_cache_len = ctx_omni->n_past;
 
+    // ---- TURN_EOS 后强制 listen 2 帧，给用户说话机会 ----
+    if (ctx_omni->force_listen_after_turn_remaining > 0) {
+        ctx_omni->force_listen_after_turn_remaining--;
+        ctx_omni->slide_last_was_listen = true;
+        ctx_omni->ended_with_listen     = true;
+        ctx_omni->current_turn_ended = true;
+        if (ctx_omni->use_tts) {
+            ctx_omni->speek_done = true;
+        }
+        print_with_timestamp("Duplex decode: force_listen after turn_eos (%d remaining), emit __IS_LISTEN__\n",
+                             ctx_omni->force_listen_after_turn_remaining);
+        {
+            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
+            ctx_omni->text_queue.push_back("__IS_LISTEN__");
+            ctx_omni->text_done_flag = true;
+            ctx_omni->text_streaming = false;
+            ctx_omni->text_cv.notify_all();
+        }
+        return true;
+    }
+
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
     if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
@@ -10241,10 +10262,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             // Python: if last_id == listen_token_id and not current_turn_ended: replace with tts_bos
             // 限制 3 次/帧：给模型 3 次机会说话，第 4 次 <|listen|> 被接受（允许模型停止）
             if (token_type == OmniTokenType::LISTEN) {
-                if (!ctx_omni->current_turn_ended && listen_replace_count < 3) {
+                if (!ctx_omni->current_turn_ended && listen_replace_count < 1) {
                     listen_replace_count++;
                     if (ctx_omni->tts_bos_token_id >= 0) {
-                        print_with_timestamp("Duplex decode: LISTEN mid-turn → feed <|tts_bos|> (%d/3)\n", listen_replace_count);
+                        print_with_timestamp("Duplex decode: LISTEN mid-turn → feed <|tts_bos|> (%d/1)\n", listen_replace_count);
                         feed_token = ctx_omni->tts_bos_token_id;
                         token_type = OmniTokenType::NORMAL;
                         tmp = "<|tts_bos|>";
@@ -10253,15 +10274,16 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
 
             // Feed the decided token to KV cache and get hidden states
-            // TURN_EOS 必须进入 KV cache，否则模型看不到自己的轮次结束标记，
-            // 后续生成会混乱（胡言乱语，跨轮次拼接文本）
-            if (token_type != OmniTokenType::TTS_EOS
+            // TURN_EOS 不进入 KV cache：feed 会让模型看到轮次结束标记，导致
+            // 过早结束轮次、输出简短。胡言乱语问题通过不收集 TURN_EOS 后的文本来解决。
+            if (token_type != OmniTokenType::TURN_EOS
+                && token_type != OmniTokenType::TTS_EOS
                 && token_type != OmniTokenType::EOS) {
                 eval_id_with_hidden(ctx_omni, params, feed_token, &ctx_omni->n_past, hidden_states);
             }
 
-            // Collect valid TTS tokens (normal text tokens, not special/end tokens)
-            if (hidden_states != nullptr && is_valid_tts_token(feed_token)) {
+            // Collect valid TTS tokens — skip text after TURN_EOS to prevent garbled output
+            if (hidden_states != nullptr && is_valid_tts_token(feed_token) && !local_is_end_of_turn) {
                 chunk_token_ids.push_back(feed_token);
                 chunk_hidden_states.insert(chunk_hidden_states.end(),
                                            hidden_states, hidden_states + llm_n_embd);
@@ -10277,6 +10299,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 || token_type == OmniTokenType::EOS) {
                 local_is_end_of_turn           = true;
                 ctx_omni->current_turn_ended   = true;
+                ctx_omni->force_listen_after_turn_remaining = 5;
                 print_with_timestamp("Duplex decode: turn_eos (type=%d), wait for chunk_eos\n",
                                      (int)token_type);
             } else if (token_type == OmniTokenType::LISTEN) {
@@ -10433,7 +10456,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // ---- 推送轮次结束标记 ----
     {
         std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
-        if (!ctx_omni->ended_with_listen) {
+        if (local_is_end_of_turn && !ctx_omni->ended_with_listen) {
+            ctx_omni->text_queue.push_back("__IS_LISTEN__");
+        } else if (!ctx_omni->ended_with_listen) {
             ctx_omni->text_queue.push_back("__END_OF_TURN__");
         }
         ctx_omni->text_done_flag = true;

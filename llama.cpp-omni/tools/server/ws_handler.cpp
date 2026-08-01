@@ -214,6 +214,8 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->wav_turn_base = 0;
     octx->round_start_positions.clear();
     octx->force_listen_used = 0;
+    octx->force_listen_after_turn_remaining = 0;
+    
 
     octx->tts_all_generated_tokens.clear();
     octx->tts_token_buffer.clear();
@@ -264,6 +266,8 @@ static void apply_session_config(common_params & params, omni_context * octx, co
     if (init.config.contains("force_listen_count") && init.config.at("force_listen_count").is_number_integer()) {
         octx->force_listen_count = init.config.at("force_listen_count").get<int>();
         octx->force_listen_used = 0;
+    octx->force_listen_after_turn_remaining = 0;
+    
     }
     if (init.config.contains("max_new_speak_tokens_per_chunk") && init.config.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
         octx->max_new_speak_tokens_per_chunk = init.config.at("max_new_speak_tokens_per_chunk").get<int>();
@@ -1262,7 +1266,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // audio queue handles continuous playback, and skipping drain
             // eliminates the inter-chunk gap that causes stuttering.
             if (octx->use_tts && !full_text.empty()) {
-                if (!omni_duplex_drain_tts_audio(octx, /*max_wait_ms*/15000, /*idle_ms*/100)) {
+                if (!omni_duplex_drain_tts_audio(octx, /*max_wait_ms*/15000, /*idle_ms*/50)) {
                     LOG_WRN("WS /backend: timed out waiting for TTS audio drain (full-duplex) for session %s\n",
                             session_id.c_str());
                 }

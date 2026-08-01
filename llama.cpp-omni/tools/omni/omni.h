@@ -269,6 +269,10 @@ struct omni_context {
     // 当前轮次是否已结束（用于决策是否允许切换到 listen 状态）
     // Python: self.current_turn_ended
     bool current_turn_ended = true;
+
+    // TURN_EOS 后强制 listen N 帧，给用户说话机会
+    bool force_listen_after_turn = false;
+    int force_listen_after_turn_remaining = 0;
     
     // 打断事件标志
     // break_event: 打断当前生成，但保持会话活跃（用于双工模式的用户打断）
