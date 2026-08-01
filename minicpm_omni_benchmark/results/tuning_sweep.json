@@ -1,0 +1,93 @@
+[
+  {
+    "label": "baseline_ub512",
+    "ub": 512,
+    "env": {},
+    "wall": 23.8,
+    "pp128": 3948.9,
+    "tg128": 54.69,
+    "tpot_ms": 18.28,
+    "ttft_ms": 32.4
+  },
+  {
+    "label": "prefill_graph",
+    "ub": 512,
+    "env": {
+      "GGML_CANN_PREFILL_USE_GRAPH": "on"
+    },
+    "wall": 22.0,
+    "pp128": 3961.2,
+    "tg128": 55.89,
+    "tpot_ms": 17.89,
+    "ttft_ms": 32.3
+  },
+  {
+    "label": "op_fusion",
+    "ub": 512,
+    "env": {
+      "GGML_CANN_OPERATOR_FUSION": "on"
+    },
+    "wall": 23.0,
+    "pp128": 3324.5,
+    "tg128": 56.42,
+    "tpot_ms": 17.73,
+    "ttft_ms": 38.5
+  },
+  {
+    "label": "acl_graph_off",
+    "ub": 512,
+    "env": {
+      "GGML_CANN_ACL_GRAPH": "off"
+    },
+    "wall": 22.0,
+    "pp128": 4042.7,
+    "tg128": 55.54,
+    "tpot_ms": 18.01,
+    "ttft_ms": 31.7
+  },
+  {
+    "label": "no_pinned",
+    "ub": 512,
+    "env": {
+      "GGML_CANN_NO_PINNED": "1"
+    },
+    "wall": 21.0,
+    "pp128": 3848.3,
+    "tg128": 55.22,
+    "tpot_ms": 18.11,
+    "ttft_ms": 33.3
+  },
+  {
+    "label": "ub256",
+    "ub": 256,
+    "env": {},
+    "wall": 22.0,
+    "pp128": 3985.4,
+    "tg128": 55.94,
+    "tpot_ms": 17.88,
+    "ttft_ms": 32.1
+  },
+  {
+    "label": "ub768",
+    "ub": 768,
+    "env": {},
+    "wall": 23.0,
+    "pp128": 3978.3,
+    "tg128": 55.64,
+    "tpot_ms": 17.97,
+    "ttft_ms": 32.2
+  },
+  {
+    "label": "fusion_plus_prefill",
+    "ub": 512,
+    "env": {
+      "GGML_CANN_OPERATOR_FUSION": "on",
+      "GGML_CANN_PREFILL_USE_GRAPH": "on"
+    },
+    "wall": 24.0,
+    "pp128": 3995.7,
+    "tg128": 55.22,
+    "tpot_ms": 18.11,
+    "ttft_ms": 32.0
+  }
+]

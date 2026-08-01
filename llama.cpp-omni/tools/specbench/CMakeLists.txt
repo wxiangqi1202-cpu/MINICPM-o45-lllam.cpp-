@@ -1,0 +1,5 @@
+set(TARGET specbench)
+add_executable(${TARGET} specbench.cpp)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/common ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/ggml/include)
+target_link_libraries(${TARGET} PRIVATE llama-common ${CMAKE_THREAD_LIBS_INIT})
+target_compile_features(${TARGET} PRIVATE cxx_std_17)

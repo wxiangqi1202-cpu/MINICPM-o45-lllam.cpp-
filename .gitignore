@@ -1,0 +1,32 @@
+# Model weights (24GB)
+MiniCPM-o-4_5-gguf/
+
+# Build artifacts
+llama.cpp-omni/build/
+
+# WAV / audio test outputs
+*.wav
+compare_turnbased.wav
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Node
+node_modules/
+demo/node_modules/
+
+# Temp / runtime
+/tmp/
+*.log
+*.flag
+
+# Docker persistent data
+demo/data/
+
+# OS files
+.DS_Store
+Thumbs.db
+core.*
+*.core

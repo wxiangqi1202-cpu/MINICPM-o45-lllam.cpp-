@@ -1,0 +1,70 @@
+[
+  {
+    "label": "baseline",
+    "ub": 512,
+    "args": [],
+    "type_k": "f16",
+    "wall": 30.7,
+    "pp128": 3587.1,
+    "pp_std": 981.5,
+    "tg128": 56.2,
+    "tg_std": 0.12,
+    "tpot_ms": 17.79,
+    "ttft_ms": 35.7
+  },
+  {
+    "label": "best_so_far",
+    "ub": 256,
+    "args": [],
+    "type_k": "f16",
+    "wall": 27.0,
+    "pp128": 3960.0,
+    "pp_std": 21.5,
+    "tg128": 55.64,
+    "tg_std": 0.39,
+    "tpot_ms": 17.97,
+    "ttft_ms": 32.3
+  },
+  {
+    "label": "kv_q8",
+    "error": "/workspace/MINICPM-llama/llama.cpp-omni/ggml/src/ggml-backend.cpp:898: pre-allocated tensor (cache_k_l0 (view)) in a buffer (CANN0) that cannot run the operation (SET_ROWS)\n/workspace/MINICPM-llama/llama.cpp-omni/build/bin/libggml-base.so.0(+0x180a4)[0xffffaf8280a4]\n/workspace/MINICPM-llama/llama.cp",
+    "wall": 11.2
+  },
+  {
+    "label": "kv_q4",
+    "error": "/workspace/MINICPM-llama/llama.cpp-omni/ggml/src/ggml-backend.cpp:898: pre-allocated tensor (cache_k_l0 (view)) in a buffer (CANN0) that cannot run the operation (SET_ROWS)\n/workspace/MINICPM-llama/llama.cpp-omni/build/bin/libggml-base.so.0(+0x180a4)[0xffff812b80a4]\n/workspace/MINICPM-llama/llama.cp",
+    "wall": 12.4
+  },
+  {
+    "label": "threads_8",
+    "ub": 512,
+    "args": [
+      "-t",
+      "8"
+    ],
+    "type_k": "f16",
+    "wall": 26.4,
+    "pp128": 4015.0,
+    "pp_std": 17.3,
+    "tg128": 56.13,
+    "tg_std": 0.05,
+    "tpot_ms": 17.82,
+    "ttft_ms": 31.9
+  },
+  {
+    "label": "threads_32",
+    "ub": 512,
+    "args": [
+      "-t",
+      "32"
+    ],
+    "type_k": "f16",
+    "wall": 28.0,
+    "pp128": 3987.8,
+    "pp_std": 15.8,
+    "tg128": 54.85,
+    "tg_std": 1.29,
+    "tpot_ms": 18.23,
+    "ttft_ms": 32.1
+  }
+]

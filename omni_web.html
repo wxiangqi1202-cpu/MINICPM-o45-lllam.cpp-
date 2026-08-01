@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MiniCPM-o 4.5 全双工对话</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", sans-serif; background: #0f0f0f; color: #e0e0e0; display: flex; flex-direction: column; align-items: center; min-height: 100vh; padding: 20px; }
+  h1 { font-size: 20px; margin-bottom: 16px; color: #fff; }
+  .status-bar { display: flex; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; justify-content: center; }
+  .badge { padding: 6px 14px; border-radius: 20px; font-size: 13px; font-weight: 600; }
+  .badge.idle { background: #333; color: #888; }
+  .badge.connecting { background: #553; color: #cc0; }
+  .badge.connected { background: #252; color: #4f4; }
+  .badge.listening { background: #235; color: #6cf; animation: pulse 1s infinite; }
+  .badge.speaking { background: #532; color: #f96; }
+  .badge.error { background: #522; color: #f66; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.5; } }
+  .panel { width: 100%; max-width: 640px; background: #1a1a1a; border-radius: 12px; padding: 20px; margin-bottom: 12px; }
+  .controls { display: flex; gap: 12px; justify-content: center; }
+  button { padding: 12px 32px; font-size: 16px; font-weight: 600; border: none; border-radius: 8px; cursor: pointer; transition: all 0.2s; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #startBtn { background: #2563eb; color: #fff; }
+  #startBtn:hover:not(:disabled) { background: #1d4ed8; }
+  #stopBtn { background: #dc2626; color: #fff; }
+  #stopBtn:hover:not(:disabled) { background: #b91c1c; }
+  .vad { margin-top: 12px; display: flex; align-items: center; gap: 8px; justify-content: center; }
+  .vad-label { font-size: 12px; color: #888; }
+  .vad-bar { width: 200px; height: 8px; background: #333; border-radius: 4px; overflow: hidden; }
+  .vad-fill { height: 100%; background: linear-gradient(90deg, #2563eb, #6cf); width: 0%; transition: width 0.1s; }
+  .hint { font-size: 12px; color: #666; text-align: center; margin-top: 8px; line-height: 1.5; }
+  .chat-box { min-height: 180px; max-height: 350px; overflow-y: auto; padding: 12px; background: #111; border-radius: 8px; font-size: 15px; line-height: 1.6; }
+  .msg-ai { color: #4f4; margin-bottom: 12px; white-space: pre-wrap; }
+  .msg-sys { color: #888; font-size: 13px; font-style: italic; }
+</style>
+</head>
+<body>
+<h1>🎤 MiniCPM-o 4.5 全双工对话</h1>
+
+<div class="status-bar">
+  <span id="wsBadge" class="badge idle">未连接</span>
+  <span id="stateBadge" class="badge idle">空闲</span>
+</div>
+
+<div class="panel">
+  <div class="controls">
+    <button id="startBtn" onclick="startSession()">开始对话</button>
+    <button id="stopBtn" onclick="stopSession()" disabled>停止</button>
+  </div>
+  <div class="vad">
+    <span class="vad-label">麦克风</span>
+    <div class="vad-bar"><div id="vadFill" class="vad-fill"></div></div>
+  </div>
+  <p class="hint">建议戴耳机。AI说话时自动静音麦克风，说完后自动恢复。</p>
+</div>
+
+<div class="panel">
+  <div id="chatBox" class="chat-box">
+    <div class="msg-sys">等待开始对话...</div>
+  </div>
+</div>
+
+<script>
+let ws = null;
+let audioCtx = null;
+let ttsAudioCtx = null;
+let micStream = null;
+let scriptNode = null;
+let pcmBuffer = [];
+const SR = 16000;
+const CHUNK = 16000;
+let isListening = false;
+let currentAiEl = null;
+let currentAiText = '';
+let nextPlayTime = 0;
+let audioQueueLen = 0;
+let micMuted = false;
+
+function setBadge(id, text, cls) {
+  const el = document.getElementById(id);
+  el.textContent = text;
+  el.className = 'badge ' + cls;
+}
+function setSys(text) {
+  document.getElementById('chatBox').innerHTML = '<div class="msg-sys">' + text + '</div>';
+}
+function appendAi(text) {
+  if (!currentAiEl) {
+    currentAiEl = document.createElement('div');
+    currentAiEl.className = 'msg-ai';
+    document.getElementById('chatBox').appendChild(currentAiEl);
+    currentAiText = '';
+  }
+  currentAiText += text;
+  currentAiEl.textContent = '🤖 ' + currentAiText;
+  document.getElementById('chatBox').scrollTop = 99999;
+}
+function f32ToB64(arr) {
+  const bytes = new Uint8Array(arr.buffer);
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+async function startSession() {
+  document.getElementById('startBtn').disabled = true;
+  setSys('正在连接...');
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({
+      audio: { sampleRate: SR, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+    });
+  } catch (e) {
+    setBadge('wsBadge', '麦克风错误', 'error');
+    setSys('无法获取麦克风: ' + e.message);
+    document.getElementById('startBtn').disabled = false;
+    return;
+  }
+  setBadge('wsBadge', '连接中...', 'connecting');
+  ws = new WebSocket('ws://' + location.hostname + ':28099/backend');
+  ws.onopen = function() {
+    setBadge('wsBadge', '已连接', 'connected');
+    setSys('正在加载模型(约30-60秒)...');
+    ws.send(JSON.stringify({ type: 'session.init', payload: { mode: 'full_duplex', use_tts: true } }));
+  };
+  ws.onmessage = function(ev) {
+    let msg; try { msg = JSON.parse(ev.data); } catch(e) { return; }
+    const t = msg.type || '';
+    if (t === 'session.created') {
+      setSys('开始说话吧！');
+      setBadge('stateBadge', '倾听中', 'listening');
+      isListening = true;
+      document.getElementById('stopBtn').disabled = false;
+      startMic();
+    } else if (t === 'response.output.delta') {
+      const k = msg.kind || '';
+      if (k === 'text' && msg.text) { appendAi(msg.text); }
+      else if (k === 'audio' && msg.audio) { setBadge('stateBadge', 'AI说话中', 'speaking'); playAudio(msg.audio); }
+      else if (k === 'listen') { /* 不改UI，等音频播完 */ }
+    } else if (t === 'response.done') { currentAiEl = null; currentAiText = ''; }
+    else if (t === 'error') { setSys('错误: ' + JSON.stringify(msg).substring(0, 200)); }
+    else if (t === 'session.closed') { setSys('会话已关闭'); }
+  };
+  ws.onerror = function() { setBadge('wsBadge', '错误', 'error'); };
+  ws.onclose = function() {
+    setBadge('wsBadge', '已断开', 'idle'); setBadge('stateBadge', '空闲', 'idle');
+    isListening = false; stopMic();
+    document.getElementById('startBtn').disabled = false; document.getElementById('stopBtn').disabled = true;
+  };
+}
+
+function startMic() {
+  audioCtx = new AudioContext({ sampleRate: SR });
+  const src = audioCtx.createMediaStreamSource(micStream);
+  scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+  scriptNode.onaudioprocess = function(e) {
+    if (!isListening) return;
+    const input = e.inputBuffer.getChannelData(0);
+    let sum = 0; for (let i = 0; i < input.length; i++) sum += input[i] * input[i];
+    document.getElementById('vadFill').style.width = Math.min(Math.sqrt(sum / input.length) * 300, 100) + '%';
+    if (micMuted) return;
+    pcmBuffer.push(new Float32Array(input));
+    let total = 0; for (const c of pcmBuffer) total += c.length;
+    if (total >= CHUNK) {
+      const merged = new Float32Array(CHUNK);
+      let off = 0, leftover = null;
+      for (const c of pcmBuffer) {
+        if (off + c.length <= CHUNK) { merged.set(c, off); off += c.length; }
+        else { const take = CHUNK - off; merged.set(c.subarray(0, take), off); leftover = c.subarray(take); break; }
+      }
+      pcmBuffer = leftover ? [leftover] : [];
+      if (ws && ws.readyState === 1)
+        ws.send(JSON.stringify({ type: 'input.append', input: { audio: f32ToB64(merged) } }));
+    }
+  };
+  src.connect(scriptNode); scriptNode.connect(audioCtx.destination);
+}
+function stopMic() {
+  if (scriptNode) { scriptNode.disconnect(); scriptNode = null; }
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+  pcmBuffer = []; micMuted = false;
+  document.getElementById('vadFill').style.width = '0%';
+}
+
+function playAudio(b64) {
+  if (!ttsAudioCtx) ttsAudioCtx = new AudioContext({ sampleRate: 24000 });
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const f32 = new Float32Array(bytes.buffer);
+  const buf = ttsAudioCtx.createBuffer(1, f32.length, 24000);
+  buf.getChannelData(0).set(f32);
+  audioQueueLen++;
+  micMuted = true; pcmBuffer = [];
+  const src = ttsAudioCtx.createBufferSource();
+  src.buffer = buf; src.connect(ttsAudioCtx.destination);
+  const now = ttsAudioCtx.currentTime;
+  if (nextPlayTime < now) nextPlayTime = now + 0.005;
+  src.start(nextPlayTime); nextPlayTime += buf.duration;
+  src.onended = function() {
+    audioQueueLen--;
+    if (audioQueueLen <= 0) {
+      audioQueueLen = 0; nextPlayTime = 0;
+      micMuted = false;
+      setBadge('stateBadge', '倾听中', 'listening');
+    }
+  };
+}
+
+function stopSession() {
+  if (ws) { ws.close(); ws = null; }
+  stopMic();
+  if (ttsAudioCtx) { ttsAudioCtx.close(); ttsAudioCtx = null; }
+  audioQueueLen = 0; nextPlayTime = 0; micMuted = false;
+  setBadge('stateBadge', '空闲', 'idle'); isListening = false;
+  document.getElementById('startBtn').disabled = false; document.getElementById('stopBtn').disabled = true;
+}
+</script>
+</body>
+</html>

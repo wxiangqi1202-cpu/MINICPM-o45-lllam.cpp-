@@ -1,0 +1,251 @@
+{
+  "mode": "concurrent",
+  "server": "http://localhost:8080",
+  "model": "MiniCPM-o-4_5",
+  "concurrency": 4,
+  "num_requests": 20,
+  "max_tokens": 256,
+  "request_rate": 0,
+  "wall_time_s": 15.345042265951633,
+  "completed": 20,
+  "failed": 0,
+  "total_input_tokens": 8060,
+  "total_output_tokens": 4569,
+  "request_throughput": 1.303352552138421,
+  "output_throughput": 297.75089053602227,
+  "total_token_throughput": 823.0019690478059,
+  "ttft_ms": {
+    "mean": 110.55612823693082,
+    "median": 116.99496454093605,
+    "p99": 145.79686902463436,
+    "std": 22.418943450580507
+  },
+  "tpot_ms": {
+    "mean": 11.980668809293967,
+    "median": 11.970999800285107,
+    "p99": 12.149311037086422,
+    "std": 0.11400613834829591
+  },
+  "details": [
+    {
+      "ttft_ms": 112.88586677983403,
+      "tpot_ms": 11.92337458441947,
+      "total_time_s": 3.153346385806799,
+      "output_tokens": 256,
+      "prompt_tokens": 214,
+      "throughput_toks": 81.18359630653173,
+      "output_preview": "<think>\n 用户现在需要描述一张图片，我得仔细观察。图片里是一个化石，看起来像是鸟类的化石，保存在岩石中。首先看整体：背景是棕黄色的岩石，化石部分是浅色的，可能是石灰岩之类的沉积岩。化石的轮廓显",
+      "status": 200,
+      "request_idx": 0
+    },
+    {
+      "ttft_ms": 135.14128304086626,
+      "tpot_ms": 11.881062921647933,
+      "total_time_s": 3.164812328061089,
+      "output_tokens": 256,
+      "prompt_tokens": 351,
+      "throughput_toks": 80.88947257003308,
+      "output_preview": "<think>\nGot it, let's analyze the image step by step. First, I'll look at the overall scene. It's a ",
+      "status": 200,
+      "request_idx": 1
+    },
+    {
+      "ttft_ms": 127.804592018947,
+      "tpot_ms": 11.88588311402675,
+      "total_time_s": 3.158704786095768,
+      "output_tokens": 256,
+      "prompt_tokens": 220,
+      "throughput_toks": 81.0458771351095,
+      "output_preview": "<think>\nGot it, let's look at the image. It's a fossil, right? The main object is a fossilized bird ",
+      "status": 200,
+      "request_idx": 3
+    },
+    {
+      "ttft_ms": 147.3081069998443,
+      "tpot_ms": 11.875827156701217,
+      "total_time_s": 3.1756440319586545,
+      "output_tokens": 256,
+      "prompt_tokens": 681,
+      "throughput_toks": 80.61356922365945,
+      "output_preview": "<think>\n 用户查询的是关于图片场景和物体的详细分析。首先得仔细观察图片中的各个元素。图片主体是一只白色的小兔子，戴着绿色的毛线帽，帽子上有绒球。兔子手里捧着一个绿色的苹果，背景是绿色的草地，有",
+      "status": 200,
+      "request_idx": 2
+    },
+    {
+      "ttft_ms": 139.35422291979194,
+      "tpot_ms": 12.008855599560775,
+      "total_time_s": 1.100062670884654,
+      "output_tokens": 82,
+      "prompt_tokens": 682,
+      "throughput_toks": 74.54120766961107,
+      "output_preview": "The image depicts a cute, animated white rabbit wearing a green knitted hat with a pom-pom on top. T",
+      "status": 200,
+      "request_idx": 5
+    },
+    {
+      "ttft_ms": 116.12729309126735,
+      "tpot_ms": 11.958418027771748,
+      "total_time_s": 3.1655238901730627,
+      "output_tokens": 256,
+      "prompt_tokens": 347,
+      "throughput_toks": 80.8712898344306,
+      "output_preview": "<think>\n用户现在需要描述这张图片，首先得仔细观察图片中的各个元素。首先看整体环境，这是一个城市高速公路的场景，天气晴朗，蓝天白云。然后看路牌，绿色的路牌上有方向信息，比如Graham Farm",
+      "status": 200,
+      "request_idx": 4
+    },
+    {
+      "ttft_ms": 124.89349488168955,
+      "tpot_ms": 11.905220521650477,
+      "total_time_s": 3.1607247279025614,
+      "output_tokens": 256,
+      "prompt_tokens": 217,
+      "throughput_toks": 80.99408269883727,
+      "output_preview": "<think>\n用户问的是关于图片中场景和物体的详细分析。首先，我 need to look at the image provided. The image shows a fossil embed",
+      "status": 200,
+      "request_idx": 6
+    },
+    {
+      "ttft_ms": 127.62158596888185,
+      "tpot_ms": 11.910090357174768,
+      "total_time_s": 3.1646946270484477,
+      "output_tokens": 256,
+      "prompt_tokens": 353,
+      "throughput_toks": 80.89248100337517,
+      "output_preview": "<think>\nGot it, let's go through the image step by step. First, I need to identify all the objects p",
+      "status": 200,
+      "request_idx": 7
+    },
+    {
+      "ttft_ms": 124.26967499777675,
+      "tpot_ms": 11.966745749882916,
+      "total_time_s": 3.17578984121792,
+      "output_tokens": 256,
+      "prompt_tokens": 678,
+      "throughput_toks": 80.60986803264778,
+      "output_preview": "<think>\n 用户让我描述这张图片，那我得仔细看看。图片里有一个可爱的白色小兔子，戴着绿色的毛线帽，帽子上有毛球。兔子手里捧着一个绿色的苹果，背景是绿色的草地，还有三叶草和小花，整体色调很清新，感",
+      "status": 200,
+      "request_idx": 8
+    },
+    {
+      "ttft_ms": 117.86263599060476,
+      "tpot_ms": 12.121220357480576,
+      "total_time_s": 1.172408807091415,
+      "output_tokens": 89,
+      "prompt_tokens": 684,
+      "throughput_toks": 75.91208754290815,
+      "output_preview": "In this image, I can identify the following objects:\n\n1. A white rabbit with large, expressive eyes.",
+      "status": 200,
+      "request_idx": 11
+    },
+    {
+      "ttft_ms": 94.72247795201838,
+      "tpot_ms": 12.155394624158262,
+      "total_time_s": 2.7445985060185194,
+      "output_tokens": 220,
+      "prompt_tokens": 218,
+      "throughput_toks": 80.15744361791748,
+      "output_preview": "<think>\nGot it, let's analyze the image. The user is asking what's in the picture. First, I need to ",
+      "status": 200,
+      "request_idx": 9
+    },
+    {
+      "ttft_ms": 93.88200496323407,
+      "tpot_ms": 12.12337574483279,
+      "total_time_s": 3.1853428198955953,
+      "output_tokens": 256,
+      "prompt_tokens": 350,
+      "throughput_toks": 80.36811560784871,
+      "output_preview": "<think>\n用户问的是关于图片场景和物体的详细分析。首先我 need to look at the image carefully. The scene is a highway with roa",
+      "status": 200,
+      "request_idx": 10
+    },
+    {
+      "ttft_ms": 72.37532990984619,
+      "tpot_ms": 12.070590427474064,
+      "total_time_s": 3.1503758889157325,
+      "output_tokens": 256,
+      "prompt_tokens": 214,
+      "throughput_toks": 81.26014451186894,
+      "output_preview": "<think>\n 用户现在需要描述一张图片，我得仔细观察。图片里是一个化石，看起来像是鸟类的化石，保存在岩石中。首先看整体：背景是棕黄色的岩石，化石部分是浅色的，可能是石灰岩之类的沉积岩。化石的轮廓显",
+      "status": 200,
+      "request_idx": 12
+    },
+    {
+      "ttft_ms": 97.78386307880282,
+      "tpot_ms": 12.065688309752767,
+      "total_time_s": 3.174534382065758,
+      "output_tokens": 256,
+      "prompt_tokens": 351,
+      "throughput_toks": 80.64174747838568,
+      "output_preview": "<think>\nGot it, let's analyze the image step by step. First, I'll look at the overall scene. It's a ",
+      "status": 200,
+      "request_idx": 13
+    },
+    {
+      "ttft_ms": 120.58729398995638,
+      "tpot_ms": 11.975253850687295,
+      "total_time_s": 1.07860760204494,
+      "output_tokens": 82,
+      "prompt_tokens": 682,
+      "throughput_toks": 76.0239403510003,
+      "output_preview": "The image depicts a cute, animated white rabbit wearing a green knitted hat with a pom-pom on top. T",
+      "status": 200,
+      "request_idx": 17
+    },
+    {
+      "ttft_ms": 121.19431491009891,
+      "tpot_ms": 12.066784862648039,
+      "total_time_s": 3.1982244548853487,
+      "output_tokens": 256,
+      "prompt_tokens": 681,
+      "throughput_toks": 80.04441327091823,
+      "output_preview": "<think>\n 用户查询的是关于图片场景和物体的详细分析。首先得仔细观察图片中的各个元素。图片主体是一只白色的小兔子，戴着绿色的毛线帽，帽子上有绒球。兔子手里捧着一个绿色的苹果，背景是绿色的草地，有",
+      "status": 200,
+      "request_idx": 14
+    },
+    {
+      "ttft_ms": 72.05201406031847,
+      "tpot_ms": 12.07801354866402,
+      "total_time_s": 3.151945468969643,
+      "output_tokens": 256,
+      "prompt_tokens": 220,
+      "throughput_toks": 81.21967924898308,
+      "output_preview": "<think>\nGot it, let's look at the image. It's a fossil, right? The main object is a fossilized bird ",
+      "status": 200,
+      "request_idx": 15
+    },
+    {
+      "ttft_ms": 96.46036103367805,
+      "tpot_ms": 12.069657333560434,
+      "total_time_s": 3.1742229810915887,
+      "output_tokens": 256,
+      "prompt_tokens": 347,
+      "throughput_toks": 80.64965868023668,
+      "output_preview": "<think>\n用户现在需要描述这张图片，首先得仔细观察图片中的各个元素。首先看整体环境，这是一个城市高速公路的场景，天气晴朗，蓝天白云。然后看路牌，绿色的路牌上有方向信息，比如Graham Farm",
+      "status": 200,
+      "request_idx": 16
+    },
+    {
+      "ttft_ms": 72.57190207019448,
+      "tpot_ms": 11.872522669899114,
+      "total_time_s": 3.1000651828944683,
+      "output_tokens": 256,
+      "prompt_tokens": 217,
+      "throughput_toks": 82.5789087960331,
+      "output_preview": "<think>\n用户问的是关于图片中场景和物体的详细分析。首先，我 need to look at the image provided. The image shows a fossil embed",
+      "status": 200,
+      "request_idx": 18
+    },
+    {
+      "ttft_ms": 96.2242460809648,
+      "tpot_ms": 11.699396423885927,
+      "total_time_s": 3.0795703341718763,
+      "output_tokens": 256,
+      "prompt_tokens": 353,
+      "throughput_toks": 83.12847969710056,
+      "output_preview": "<think>\nGot it, let's go through the image step by step. First, I need to identify all the objects p",
+      "status": 200,
+      "request_idx": 19
+    }
+  ]
+}
