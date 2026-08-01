@@ -1267,15 +1267,18 @@ static acl_tensor_ptr get_cache_acl_tensor(ggml_backend_cann_context & ctx,
 void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src = dst->src[0];
 
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+
     acl_tensor_ptr acl_src = ggml_cann_create_tensor(src);
     acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst);
+    auto t1 = clock::now();
 
     float eps;
     memcpy(&eps, dst->op_params, sizeof(float));
 
     // build gamma.
     size_t acl_gamma_nb[GGML_MAX_DIMS];
-    // gamma's type is the same with dst.
     acl_gamma_nb[0] = ggml_type_size(dst->type);
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
         acl_gamma_nb[i] = acl_gamma_nb[i - 1] * src->ne[i - 1];
@@ -1289,7 +1292,6 @@ void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     // build rstd.
     int64_t acl_rstd_ne[] = { src->ne[1], src->ne[2], src->ne[3] };
     size_t  acl_rstd_nb[GGML_MAX_DIMS - 1];
-    // rstd will always be F32.
     acl_rstd_nb[0] = sizeof(float);
     for (int i = 1; i < GGML_MAX_DIMS - 1; i++) {
         acl_rstd_nb[i] = acl_rstd_nb[i - 1] * acl_rstd_ne[i - 1];
@@ -1299,8 +1301,24 @@ void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                              acl_rstd_ne, acl_rstd_nb, GGML_TYPE_F32, GGML_MAX_DIMS - 1,
                              0.0f  // value
         );
+    auto t2 = clock::now();
 
     GGML_CANN_CALL_ACLNN_OP(ctx, RmsNorm, acl_src.get(), acl_gamma.get(), eps, acl_dst.get(), acl_rstd.get());
+    auto t3 = clock::now();
+
+    // [RMS_PROF] 细分计时（前 20 次）
+    {
+        static int _rms_prof = 0;
+        if (_rms_prof < 20) {
+            double ms_create = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            double ms_cache  = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            double ms_aclnn  = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            double ms_total  = std::chrono::duration<double, std::milli>(t3 - t0).count();
+            std::fprintf(stderr, "[RMS_PROF] #%d create=%.2f cache=%.2f aclnn=%.2f total=%.2fms (ne[0]=%lld)\n",
+                         _rms_prof, ms_create, ms_cache, ms_aclnn, ms_total, (long long)src->ne[0]);
+            _rms_prof++;
+        }
+    }
 }
 
 // TODO: performace is low.

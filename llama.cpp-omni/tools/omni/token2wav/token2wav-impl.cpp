@@ -18,6 +18,7 @@ typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bo
 #include <chrono>
 #include <fstream>
 #include <random>
+#include <map>
 #include <unordered_map>
 
 #if defined(ENABLE_COREML) && defined(__APPLE__)
@@ -6766,6 +6767,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
             return false;
         }
     }
+    double _voc_upload = 0, _voc_compute = 0;
     {
         omni::flow::profile::ScopeTimer _t("voc.upload");
         model->hg2->gen.dsp.hg_stft16_params_upload_consts(model->backend);
@@ -6776,14 +6778,24 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
             hg_backend_tensor_set(model->backend, cache_source_t1_b, cache_source_bt1.data(),
                                                      cache_source_bt1.size() * sizeof(float));
         }
+        _voc_upload = _t.elapsed_ms();
     }
     if (omni::flow::profile::print_graph_enabled()) {
         static std::atomic<bool> printed{ false };
         bool                     expected = false;
         if (printed.compare_exchange_strong(expected, true)) {
+            int nn = ggml_graph_n_nodes(gf);
             std::fprintf(stderr, "[profile] ===== vocoder (HiFiGAN2) graph =====\n");
-            std::fprintf(stderr, "[profile] n_nodes=%d\n", ggml_graph_n_nodes(gf));
-            ggml_graph_print(gf);
+            std::fprintf(stderr, "[profile] n_nodes=%d\n", nn);
+            std::map<ggml_op, int> op_counts;
+            for (int i = 0; i < nn; i++) {
+                struct ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node) op_counts[node->op]++;
+            }
+            std::fprintf(stderr, "[profile] voc op distribution:\n");
+            for (auto & [op, cnt] : op_counts) {
+                std::fprintf(stderr, "[profile]   %-20s = %d\n", ggml_op_name(op), cnt);
+            }
         }
     }
     {
@@ -6793,6 +6805,15 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
             LOG_ERROR( "voc_hg2_runner_eval_stream: ggml_backend_graph_compute failed\n");
             ggml_free(ctx);
             return false;
+        }
+        _voc_compute = _t.elapsed_ms();
+    }
+    {
+        static int _voc_sub_count = 0;
+        if (_voc_sub_count < 15) {
+            std::fprintf(stderr, "[T2W_VOC_SUB] #%d voc_upload=%.2f voc_compute=%.2fms\n",
+                         _voc_sub_count, _voc_upload, _voc_compute);
+            _voc_sub_count++;
         }
     }
     omni::flow::profile::ScopeTimer _download_timer("voc.download");
@@ -7929,12 +7950,14 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
     runner_bt_to_tb(token_bt, B, T_token, token_tb);
     std::vector<float> spk_cb;
     runner_bc_to_cb(spk_bc, B, C_spk, spk_cb);
+    double _t2m_upload = 0, _t2m_noise = 0, _t2m_compute = 0;
     {
         omni::flow::profile::ScopeTimer _t("t2m.upload");
         backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, token_tb.data(),
                                          token_tb.size() * sizeof(int32_t));
         backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
         runner_feed_enc_stream_pos(loader_.backend(), sess_->ctx, loader_.encoder());
+        _t2m_upload = _t.elapsed_ms();
     }
     const int     call_id      = last_chunk ? sess_->call_id_last : sess_->call_id_nonlast;
     const int64_t last_att_len = sess_->est_att_cache ? sess_->est_att_cache->ne[1] : 0;
@@ -7945,22 +7968,31 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         omni::flow::profile::ScopeTimer _t("t2m.feed_noise");
         runner_feed_cfm_noise_ts(loader_.backend(), sess_->ctx, call_id, n_timesteps, temperature, last_att_len, C, T,
                                      B);
+        _t2m_noise = _t.elapsed_ms();
     }
     // 根据last_chunk选择图并执行推理
     ggml_cgraph *     gf = last_chunk ? sess_->gf_last : sess_->gf_nonlast;
     if (omni::flow::profile::print_graph_enabled()) {
-        // 非 last 图和 last 图各打印一次（帮助 profile 阶段看清楚 encoder+flow 融合图的规模）
         static std::atomic<bool> printed_nonlast{ false };
         static std::atomic<bool> printed_last{ false };
         std::atomic<bool> &      flag     = last_chunk ? printed_last : printed_nonlast;
         bool                     expected = false;
         if (flag.compare_exchange_strong(expected, true)) {
-            std::fprintf(stderr,
-                         "[profile] ===== token2mel graph (%s) =====\n",
+            std::fprintf(stderr, "[profile] ===== token2mel graph (%s) =====\n",
                          last_chunk ? "gf_last" : "gf_nonlast");
+            int nn = ggml_graph_n_nodes(gf);
             std::fprintf(stderr, "[profile] n_nodes=%d n_timesteps=%d T_chunk_token=%lld B=%lld\n",
-                         ggml_graph_n_nodes(gf), n_timesteps, (long long) sess_->T_chunk_token, (long long) B);
-            ggml_graph_print(gf);
+                         nn, n_timesteps, (long long) sess_->T_chunk_token, (long long) B);
+            // 统计算子类型分布
+            std::map<ggml_op, int> op_counts;
+            for (int i = 0; i < nn; i++) {
+                struct ggml_tensor * node = ggml_graph_node(gf, i);
+                if (node) op_counts[node->op]++;
+            }
+            std::fprintf(stderr, "[profile] op distribution:\n");
+            for (auto & [op, cnt] : op_counts) {
+                std::fprintf(stderr, "[profile]   %-20s = %d\n", ggml_op_name(op), cnt);
+            }
         }
     }
     {
@@ -7993,6 +8025,15 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         }
         if (runner_backend_is_device(loader_.backend())) {
             ggml_backend_synchronize(loader_.backend());
+        }
+        _t2m_compute = _t.elapsed_ms();
+    }
+    {
+        static int _t2m_sub_count = 0;
+        if (_t2m_sub_count < 15) {
+            std::fprintf(stderr, "[T2W_T2M_SUB] #%d upload=%.2f noise=%.2f compute=%.2fms\n",
+                         _t2m_sub_count, _t2m_upload, _t2m_noise, _t2m_compute);
+            _t2m_sub_count++;
         }
     }
     {

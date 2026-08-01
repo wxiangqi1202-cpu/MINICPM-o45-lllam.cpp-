@@ -21,6 +21,9 @@
  */
 
 #include "ggml-cann.h"
+#include <algorithm>
+#include <chrono>
+#include <map>
 
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
@@ -2274,11 +2277,26 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     static bool opt_fusion = parse_bool(get_env_as_lowercase("GGML_CANN_OPERATOR_FUSION").value_or(""));
 
     if (!use_cann_graph || cann_graph_capture_required) {
+        // [OP_TYPE_PROF] 按算子类型累计耗时
+        struct OpTiming { double total_ms = 0; int count = 0; };
+        static std::map<ggml_op, OpTiming> op_timings;
+        static int prof_call_count = 0;
+        bool do_prof = (prof_call_count < 3);
+        prof_call_count++;
+
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
-                    ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                    if (do_prof) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                        auto t1 = std::chrono::steady_clock::now();
+                        op_timings[GGML_OP_RMS_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        op_timings[GGML_OP_RMS_NORM].count++;
+                    } else {
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                    }
                     i++;
                     continue;
                 }
@@ -2293,11 +2311,42 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                 continue;
             }
 
-            bool ok = ggml_cann_compute_forward(*cann_ctx, node);
-            if (!ok) {
-                GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+            if (do_prof) {
+                auto t0 = std::chrono::steady_clock::now();
+                bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+                auto t1 = std::chrono::steady_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                op_timings[node->op].total_ms += ms;
+                op_timings[node->op].count++;
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                }
+                GGML_ASSERT(ok);
+            } else {
+                bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                }
+                GGML_ASSERT(ok);
             }
-            GGML_ASSERT(ok);
+        }
+
+        // [OP_TYPE_PROF] 打印结果（第3次调用后）
+        if (prof_call_count == 3) {
+            std::vector<std::pair<ggml_op, OpTiming>> sorted(op_timings.begin(), op_timings.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
+                return a.second.total_ms > b.second.total_ms;
+            });
+            std::fprintf(stderr, "\n[OP_TYPE_PROF] ===== per-op-type timing (3 calls accumulated) =====\n");
+            double grand_total = 0;
+            for (auto & [op, t] : sorted) {
+                double avg = t.count > 0 ? t.total_ms / t.count : 0;
+                std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms avg=%6.2fms\n",
+                             ggml_op_name(op), t.count, t.total_ms, avg);
+                grand_total += t.total_ms;
+            }
+            std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms\n", "GRAND TOTAL", 0, grand_total);
+            std::fprintf(stderr, "[OP_TYPE_PROF] ===== end =====\n\n");
         }
     }
 
