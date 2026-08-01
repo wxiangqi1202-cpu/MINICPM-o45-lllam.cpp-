@@ -1456,7 +1456,7 @@ async function startSession() {
     // Create RealtimeSession + wire hooks
     session = new RealtimeSession('omni', {
         getMaxKvTokens: () => parseInt(document.getElementById('maxKvTokens').value, 10) || 8192,
-        getPlaybackDelayMs: () => parseInt(document.getElementById('playbackDelay').value, 10) || 200,
+        getPlaybackDelayMs: () => parseInt(document.getElementById('playbackDelay').value, 10) || 400,
         outputSampleRate: SAMPLE_RATE_OUT,
         getWsUrl: () => {
             const proto = location.protocol === 'https:' ? 'wss' : 'ws';

@@ -1276,12 +1276,24 @@ static void weight_format_to_nz(ggml_tensor * tensor, int device) {
  * @param offset Offset in the source data from where to start copying.
  * @param size Size of the data to be copied, in bytes.
  */
+// [崩溃诊断] ACL graph 捕获期间的 memcpy 定位：捕获模式下禁 host->device memcpy，
+// 若捕获期间有 set_tensor 被调用会崩溃。该计数器标记捕获区间。
+static thread_local int g_cann_capture_depth = 0;
+
 static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *         tensor,
                                                 const void *          data,
                                                 size_t                offset,
                                                 size_t                size) {
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
+
+    if (g_cann_capture_depth > 0) {
+        // [崩溃诊断] 捕获期间被 set_tensor：这是崩溃的直接原因，打印 tensor 信息定位
+        GGML_LOG_ERROR("[CAPTURE_SET] capture-mode set_tensor! tensor=%s op=%s ne=[%lld %lld %lld %lld] size=%zu offset=%zu\n",
+                       tensor->name ? tensor->name : "?", ggml_op_name(tensor->op),
+                       (long long)tensor->ne[0], (long long)tensor->ne[1],
+                       (long long)tensor->ne[2], (long long)tensor->ne[3], size, offset);
+    }
 
     ggml_cann_set_device(ctx->device);
 
@@ -2269,6 +2281,11 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                                             bool                        cann_graph_capture_required) {
 #ifdef USE_ACL_GRAPH
     if (use_cann_graph && cann_graph_capture_required) {  // Begin CANN graph capture
+        // [崩溃修复] 捕获模式禁止 host->device memcpy / device malloc。
+        // 必须先同步 stream，确保所有在途的异步 memcpy 已完成，stream 干净后才能进入捕获。
+        // 类似 CUDA 的 cudaStreamSynchronize before cudaStreamBeginCapture。
+        ACL_CHECK(aclrtSynchronizeStream(cann_ctx->stream()));
+        g_cann_capture_depth++;
         ACL_CHECK(aclmdlRICaptureBegin(cann_ctx->stream(), ACL_MODEL_RI_CAPTURE_MODE_GLOBAL));
     }
 #endif  // USE_ACL_GRAPH
@@ -2357,6 +2374,7 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
 
         if (cann_graph_capture_required) {  // End CANN graph capture
             ACL_CHECK(aclmdlRICaptureEnd(cann_ctx->stream(), &matched_graph->graph));
+            g_cann_capture_depth--;
         }
 
         // Execute CANN graph
@@ -2411,6 +2429,24 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
     if (use_cann_graph) {
         // If no matching graph is found, the graph needs to be recaptured.
         graph_capture_required = !cann_ctx->graph_lru_cache.find_and_move_to_front(cgraph);
+
+        // [TTS_GRAPH_PROF] 打印 TTS graph cache 状态
+        {
+            static int _graph_prof_count = 0;
+            if (_graph_prof_count < 10) {
+                bool has_fa = false;
+                int n_nodes = cgraph->n_nodes;
+                for (int i = 0; i < n_nodes && !has_fa; i++) {
+                    if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT) has_fa = true;
+                }
+                std::fprintf(stderr, "[TTS_GRAPH_PROF] #%d n_nodes=%d capture=%s flash_attn=%s cache_size=%zu\n",
+                             _graph_prof_count, n_nodes,
+                             graph_capture_required ? "YES(cold)" : "NO(replay)",
+                             has_fa ? "YES" : "NO",
+                             cann_ctx->graph_lru_cache.cache_list.size());
+                _graph_prof_count++;
+            }
+        }
 
         if (graph_capture_required) {
             // If no matching graph is found, add a new ACL graph.

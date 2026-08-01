@@ -837,7 +837,7 @@ async function startSession() {
 
     session = new RealtimeSession('adx', {
         getMaxKvTokens: () => parseInt(document.getElementById('maxKvTokens').value, 10) || 8192,
-        getPlaybackDelayMs: () => parseInt(document.getElementById('playbackDelay').value, 10) || 200,
+        getPlaybackDelayMs: () => parseInt(document.getElementById('playbackDelay').value, 10) || 800,
         outputSampleRate: SAMPLE_RATE_OUT,
         getWsUrl: () => {
             const proto = location.protocol === 'https:' ? 'wss' : 'ws';

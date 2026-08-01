@@ -14,7 +14,7 @@ export class RealtimeSession {
         this.prefix = prefix;
         this.config = {
             getMaxKvTokens: config.getMaxKvTokens || (() => 8192),
-            getPlaybackDelayMs: config.getPlaybackDelayMs || (() => 200),
+            getPlaybackDelayMs: config.getPlaybackDelayMs || (() => 800),
             getStopOnSlidingWindow: config.getStopOnSlidingWindow || (() => false),
             outputSampleRate: config.outputSampleRate || 24000,
             getWsUrl: config.getWsUrl || (() => {

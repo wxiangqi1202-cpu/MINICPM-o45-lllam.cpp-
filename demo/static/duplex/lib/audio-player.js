@@ -13,11 +13,11 @@ export class AudioPlayer {
     /**
      * @param {object} [options]
      * @param {number} [options.outputSampleRate] - Expected output sample rate (e.g. 24000)
-     * @param {function} [options.getPlaybackDelayMs] - Returns playback delay in ms (default: () => 200)
+     * @param {function} [options.getPlaybackDelayMs] - Returns playback delay in ms (default: () => 800)
      */
     constructor(options = {}) {
         this._outputSR_expected = options.outputSampleRate || 24000;
-        this._getDelayMs = options.getPlaybackDelayMs || (() => 200);
+        this._getDelayMs = options.getPlaybackDelayMs || (() => 800);
 
         this._ctx = null;
         this._outputSR = 0;

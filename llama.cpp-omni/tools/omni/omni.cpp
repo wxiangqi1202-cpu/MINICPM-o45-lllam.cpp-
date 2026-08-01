@@ -2145,10 +2145,10 @@ bool load_tts_weights_from_gguf(struct omni_context * ctx_omni, const char * tts
         int hs = ctx_omni->head_code_hidden_size;       // 768
         int nat = ctx_omni->head_code_num_audio_tokens;  // 6562
 
-        // 使用 CANN0 (NPU 0) 后端加速 head_code matmul
-        auto * cann0_dev = ggml_backend_dev_by_name("CANN0");
-        if (cann0_dev) {
-            ctx_omni->head_code_backend = ggml_backend_dev_init(cann0_dev, nullptr);
+        // head_code matmul 使用 CANN1 (NPU 7)，与 TTS 同设备
+        auto * cann1_dev = ggml_backend_dev_by_name("CANN1");
+        if (cann1_dev) {
+            ctx_omni->head_code_backend = ggml_backend_dev_init(cann1_dev, nullptr);
             if (ctx_omni->head_code_backend) {
                 print_with_timestamp("TTS: head_code backend = %s\n", ggml_backend_name(ctx_omni->head_code_backend));
             }
@@ -4146,17 +4146,15 @@ static struct llama_model * llama_init_tts(common_params * params, std::string m
     llama_model_params model_params = common_model_params_to_llama(*params);
     model_params.partial_load = true;
 
-    // 将 TTS 模型加载到 CANN0 (NPU 0)，与 LLM (NPU 7) 分离
-    auto * cann0_dev = ggml_backend_dev_by_name("CANN0");
-    if (cann0_dev) {
+    // TTS 模型加载到 CANN1 (NPU 7)，避免与 T2W 共享 NPU 0 内存池
+    auto * cann1_dev = ggml_backend_dev_by_name("CANN1");
+    if (cann1_dev) {
         static ggml_backend_dev_t tts_devices[] = { nullptr, nullptr };
-        tts_devices[0] = cann0_dev;
+        tts_devices[0] = cann1_dev;
         model_params.devices = tts_devices;
-        print_with_timestamp("TTS model: loading on CANN0 (NPU 0) for parallel execution with LLM\n");
-    } else {
-        print_with_timestamp("TTS model: CANN0 not found, falling back to default device\n");
+        print_with_timestamp("TTS model: loading on CANN1 (NPU 7)\n");
     }
-    
+
     if (n_gpu_layers_override >= 0) {
         model_params.n_gpu_layers = n_gpu_layers_override;
     }
@@ -4311,16 +4309,29 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         
         // TTS 模型使用独立的上下文参数
+        // TTS 使用 batch.embd（embedding 输入），ACL Graph 捕获不支持同步内存拷贝，
+        // 创建 TTS context 前临时关闭 ACL Graph，LLM context 已创建保持开启
+        const char * saved_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
+        setenv("GGML_CANN_ACL_GRAPH", "off", 1);
+
         llama_context_params tts_ctx_params = common_context_params_to_llama(*params);
         // TTS 实际只用 ~200 token（condition + audio tokens），大幅减小 n_ctx 可减少
         // KV cache 内存分配和 attention 计算量，显著提升 TTS per-token 速度
-        tts_ctx_params.n_ctx = 512;
+        tts_ctx_params.n_ctx = 4096;
         
         // [CANN优化] TTS 模型不需要 logits 输出 (vocab=158626, 每次D2H 634KB 浪费)
         // 手动用 head_code 计算 audio logits, 不需要 llama 的 logits
         tts_ctx_params.embeddings = true;  // 只输出 embeddings
         // 注意: has_logits 仍为 true, 但通过设置 batch.logits=NULL 可以跳过 logits D2H
         llama_context * ctx_tts_llama = llama_new_context_with_model(tts_model, tts_ctx_params);
+
+        // 恢复 ACL Graph 设置（LLM 已创建，TTS context 已用 off 创建）
+        if (saved_acl_graph) {
+            setenv("GGML_CANN_ACL_GRAPH", saved_acl_graph, 1);
+        } else {
+            unsetenv("GGML_CANN_ACL_GRAPH");
+        }
+
         if (ctx_tts_llama == NULL) {
             LOG_ERR("%s: error: failed to create the TTS llama_context\n", __func__);
             llama_free_model(tts_model);
@@ -6468,7 +6479,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
 #ifdef GGML_USE_CANN
     {
         // TTS 模型与 LLM 在同一设备（CANN1 = NPU 7）
-        int tts_cann_device = 0;  // TTS 移到 NPU 0，与 LLM (NPU 7) 并行
+        int tts_cann_device = 1;  // TTS 在 NPU 7（与 LLM 相同），与 LLM (NPU 7) 并行
         size_t _free = 0, _total = 0;
         ggml_backend_cann_get_device_memory(tts_cann_device, &_free, &_total);
         print_with_timestamp("TTS thread (duplex): using CANN device %d (free=%zuMB / total=%zuMB)\n",
