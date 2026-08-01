@@ -10253,8 +10253,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
 
             // Feed the decided token to KV cache and get hidden states
-            if (token_type != OmniTokenType::TURN_EOS
-                && token_type != OmniTokenType::TTS_EOS
+            // TURN_EOS 必须进入 KV cache，否则模型看不到自己的轮次结束标记，
+            // 后续生成会混乱（胡言乱语，跨轮次拼接文本）
+            if (token_type != OmniTokenType::TTS_EOS
                 && token_type != OmniTokenType::EOS) {
                 eval_id_with_hidden(ctx_omni, params, feed_token, &ctx_omni->n_past, hidden_states);
             }
