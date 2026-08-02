@@ -255,11 +255,14 @@ static bool is_end_token(struct omni_context * ctx, llama_token token) {
     OmniTokenType type = get_token_type(ctx, token);
     
     if (ctx->duplex_mode) {
+        // [与 Python 对齐] turn_eos 不是 chunk_terminator，不触发 llm_finish。
+        // Python: chunk_terminator_token_ids = [listen, chunk_eos, chunk_tts_eos]
+        // 模型生成 turn_eos 后继续生成，直到自然产生 listen/chunk_eos 才结束。
+        // 这样 KV cache 中会有 ...turn_eos → listen → </unit> 的正确序列。
         return 
             type == OmniTokenType::LISTEN ||
             type == OmniTokenType::CHUNK_EOS ||
-            type == OmniTokenType::CHUNK_TTS_EOS ||
-            type == OmniTokenType::TURN_EOS;
+            type == OmniTokenType::CHUNK_TTS_EOS;
     } else {
         // 单工流式 TTS 模式: 
         // Python (ChunkPrefillChunkGenerate): terminators=["<|tts_eos|>", "<|im_end|>", "</s>"]
@@ -10225,7 +10228,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         ctx_omni->force_listen_used++;
         ctx_omni->slide_last_was_listen = true;
         ctx_omni->ended_with_listen     = true;
-        ctx_omni->current_turn_ended = false;
+        ctx_omni->current_turn_ended = true;  // [与 Python 对齐] force_listen 不改变 turn 结束状态
         if (ctx_omni->use_tts) {
             ctx_omni->speek_done = true;
         }
@@ -10245,7 +10248,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     const int step_size   = 6;   // tokens per chunk (keep small for fast TTS prefill)
     bool llm_finish                  = false;
-    int  listen_replace_count        = 0;  // limit <|listen|>→<|tts_bos|> replacements per decode call
+    // [与 Python 对齐] listen 替换不限次数（Python 每次 current_turn_ended=False 都替换）
     bool local_is_end_of_turn        = false;
     int  current_chunk_tokens        = 0;
     const int max_chunk_tokens       = ctx_omni->max_new_speak_tokens_per_chunk;
@@ -10299,12 +10302,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
             // Handle <|listen|> replacement (与 Python 对齐):
             // Python: if last_id == listen_token_id and not current_turn_ended: replace with tts_bos
-            // 限制 3 次/帧：给模型 3 次机会说话，第 4 次 <|listen|> 被接受（允许模型停止）
+            // [与 Python 对齐] 不限次数：current_turn_ended=False 时每次 listen 都替换
             if (token_type == OmniTokenType::LISTEN) {
-                if (!ctx_omni->current_turn_ended && listen_replace_count < 1) {
-                    listen_replace_count++;
+                if (!ctx_omni->current_turn_ended) {
                     if (ctx_omni->tts_bos_token_id >= 0) {
-                        print_with_timestamp("Duplex decode: LISTEN mid-turn → feed <|tts_bos|> (%d/1)\n", listen_replace_count);
+                        print_with_timestamp("Duplex decode: LISTEN mid-turn → feed <|tts_bos|>\n");
                         feed_token = ctx_omni->tts_bos_token_id;
                         token_type = OmniTokenType::NORMAL;
                         tmp = "<|tts_bos|>";
@@ -10313,10 +10315,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
 
             // Feed the decided token to KV cache and get hidden states
-            // TURN_EOS 不进入 KV cache：feed 会让模型看到轮次结束标记，导致
-            // 过早结束轮次、输出简短。胡言乱语问题通过不收集 TURN_EOS 后的文本来解决。
-            if (token_type != OmniTokenType::TURN_EOS
-                && token_type != OmniTokenType::TTS_EOS
+            // [与 Python 对齐] TURN_EOS 进入 KV cache（Python decoder.feed 所有 token）。
+            // 模型需要看到自己的轮次结束标记，才能正确生成后续的 <|listen|>。
+            if (token_type != OmniTokenType::TTS_EOS
                 && token_type != OmniTokenType::EOS) {
                 eval_id_with_hidden(ctx_omni, params, feed_token, &ctx_omni->n_past, hidden_states);
             }
@@ -10338,8 +10339,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                 || token_type == OmniTokenType::EOS) {
                 local_is_end_of_turn           = true;
                 ctx_omni->current_turn_ended   = true;
-                ctx_omni->force_listen_after_turn_remaining = 1;
-                print_with_timestamp("Duplex decode: turn_eos (type=%d), wait for chunk_eos\n",
+                // [与 Python 对齐] 不设置 force_listen_after_turn_remaining。
+                // 模型会在 turn_eos 后自然生成 <|listen|>（current_turn_ended=True，不替换）。
+                print_with_timestamp("Duplex decode: turn_eos (type=%d), continuing for listen\n",
                                      (int)token_type);
             } else if (token_type == OmniTokenType::LISTEN) {
                 // LISTEN handling: if replaced above, token_type was set to NORMAL
