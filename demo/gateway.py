@@ -467,7 +467,7 @@ async def _api_worker_passthrough_ws(
             recorder = None
 
         ws_url = f"ws://{worker.host}:{worker.port}{worker_path}?{identity_qs}"
-        worker_ws = await websockets.connect(ws_url, open_timeout=5, max_size=128 * 1024 * 1024)
+        worker_ws = await websockets.connect(ws_url, open_timeout=30, ping_timeout=60, ping_interval=30, max_size=128 * 1024 * 1024)
 
         def record_or_buffer(direction: str, frame: Dict[str, Any]) -> None:
             nonlocal recorder

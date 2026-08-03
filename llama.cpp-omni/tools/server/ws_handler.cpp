@@ -202,7 +202,7 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->base_output_dir = output_dir;
 
     octx->break_event.store(false);
-    octx->current_turn_ended = false;
+    octx->current_turn_ended = true;  // [对齐 Python] 初始为 true（等待用户说话，不强制模型说）
     octx->llm_generation_done = false;
     octx->need_speek = false;
     octx->speek_done = true;

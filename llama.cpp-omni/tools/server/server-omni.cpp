@@ -365,11 +365,14 @@ int main(int argc, char ** argv) {
     //
     // Backend Protocol (WebSocket + HTTP unary)
     //
-    svr.WebSocket("/backend", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+    auto ws_backend_handler = [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
         handle_ws_backend(ws, state.session_mgr, params,
                           /*model*/nullptr, /*ctx*/nullptr,
                           state.octx, state.octx_mutex);
-    });
+    };
+    svr.WebSocket("/backend", ws_backend_handler);
+    svr.WebSocket("/v1/worker/duplex", ws_backend_handler);
+    svr.WebSocket("/v1/worker/chat", ws_backend_handler);
 
     svr.Post("/sessions/:session_id/close", [&](const httplib::Request & req, httplib::Response & res) {
         std::string session_id = req.path_params.at("session_id");

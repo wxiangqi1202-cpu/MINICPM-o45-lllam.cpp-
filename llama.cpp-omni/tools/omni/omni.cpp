@@ -9441,8 +9441,11 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params) 
                 if (!chunk_wav.empty()) {
                     // Audio output callback (for WS protocol)
                     if (ctx_omni->audio_output_cb) {
+                        print_with_timestamp("T2W: audio_output_cb calling with %d samples\n", (int)chunk_wav.size());
                         ctx_omni->audio_output_cb(chunk_wav.data(), static_cast<int>(chunk_wav.size()),
                                                   sample_rate, is_last_window);
+                    } else {
+                        print_with_timestamp("T2W: audio_output_cb is NULL! Cannot send audio to client\n");
                     }
 
                     // Write WAV file
@@ -9744,11 +9747,20 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
 
         auto t_enc_begin = std::chrono::high_resolution_clock::now();
 
-        // vision_set_max_slice_nums 只改 ctx_vision 的一个配置字段，不影响 ctx_audio，
-        // 所以放在 VPM 任务启动之前（主线程）设置是安全的；若放 VPM 任务内部设置，
-        // 也不会被 APM 看到。
-        if (has_img && req->max_slice_nums >= 1) {
-            vision_set_max_slice_nums(ctx_omni->ctx_vision, req->max_slice_nums);
+        // 全双工视频模式下强制 max_slice_nums=0（只保留 overview，64 tokens/帧）。
+        // 原因：
+        //   1. max_slice_nums=1 在 vision 内部表示 "1 slice + overview = 2 chunks = 128 tokens"
+        //   2. 全双工 1fps 视频不需要高清 slicing（那是大图/文档场景）
+        //   3. 每帧 128 tokens 会快速累积导致 FP16 Flash Attention 在高 n_past 时 NaN
+        //   4. Python 参考实现全双工也只使用 overview
+        // max_slice_nums=0 表示"不做 slicing，只输出 overview"（1 chunk, 64 tokens）。
+        if (has_img) {
+            int effective_slices = (req->max_slice_nums <= 0) ? 0 : req->max_slice_nums;
+            // 全双工模式下限制为 0（只 overview），避免 token 爆炸和 NaN
+            if (ctx_omni->duplex_mode) {
+                effective_slices = 0;
+            }
+            vision_set_max_slice_nums(ctx_omni->ctx_vision, effective_slices);
         }
 
         // ---- VPM 任务 ----
@@ -10005,6 +10017,19 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     bool has_audio  = (n_audio_tokens > 0);
     bool has_vision = !packet->vision_embed.empty();
 
+    // [修复多轮对话] 降低 vision 帧率以平衡音频/视觉比例。
+    // 全双工中每帧 77 tokens（64 vision + 10 audio + 3 special），音频仅占 13%。
+    // 通过每 N 帧才注入一次 vision（其他帧纯音频），让模型有足够的音频上下文来检测语音。
+    // vision_inject_interval=3 表示每 3 帧注入一次 vision（~3fps 输入中实际 1fps vision）。
+    if (has_vision) {
+        static thread_local int vision_frame_counter = 0;
+        const int vision_inject_interval = 3;
+        vision_frame_counter++;
+        if (vision_frame_counter % vision_inject_interval != 1) {
+            has_vision = false;
+        }
+    }
+
     if (ctx_omni->sliding_window_config.mode != "off") {
         sliding_window_register_unit_start(ctx_omni);
     }
@@ -10096,6 +10121,16 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
         bool has_audio  = (n_audio_tokens > 0);
         bool has_vision = !packet->vision_embed.empty();
 
+        // [修复多轮对话] 同 fused 路径：降低 vision 帧率
+        if (has_vision) {
+            static thread_local int vision_frame_counter_fb = 0;
+            const int vision_inject_interval = 3;
+            vision_frame_counter_fb++;
+            if (vision_frame_counter_fb % vision_inject_interval != 1) {
+                has_vision = false;
+            }
+        }
+
         if (has_vision) {
             int n_chunks         = (int)packet->vision_embed.size();
             int tokens_per_chunk = (int)packet->vision_embed[0].size() / hidden_size;
@@ -10182,6 +10217,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // duplex 下 llm_generation_done 不重置（与老路径对齐）
     ctx_omni->ended_with_listen = false;
 
+    // [对齐 Python] current_turn_ended 跨帧持久化，不在每帧重置。
+    // Python: _reset_streaming_state() 初始化为 True（模型默认等待）；
+    //   模型 speak 时设 False（listen 被替换，让模型继续说）；
+    //   turn_eos 时设 True（listen 不再替换，模型停止）。
+
     if (ctx_omni->break_event.load()) {
         ctx_omni->break_event.store(false);
         print_with_timestamp("Duplex decode: reset break_event at start\n");
@@ -10248,7 +10288,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
     const int step_size   = 6;   // tokens per chunk (keep small for fast TTS prefill)
     bool llm_finish                  = false;
-    // [与 Python 对齐] listen 替换不限次数（Python 每次 current_turn_ended=False 都替换）
+    // [对齐 Python] listen→tts_bos 替换不限次数。
+    // Python: if last_id == listen_token_id and (not self.current_turn_ended): replace with tts_bos
+    // 替换后 tts_bos 被 feed 到模型，模型看到 tts_bos 后会生成 speak 或真正的 terminator。
+    // Python 不会死循环因为 tts_bos feed 后模型行为会改变。
+    // 安全阀：如果连续替换超过 max_tgt_len 次仍然全是 listen，循环会被外层 j < max_tgt_len 限制终止。
     bool local_is_end_of_turn        = false;
     int  current_chunk_tokens        = 0;
     const int max_chunk_tokens       = ctx_omni->max_new_speak_tokens_per_chunk;
@@ -10269,10 +10313,15 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         std::vector<float>       chunk_hidden_states;
         local_is_end_of_turn     = false;
 
+        int total_steps_in_chunk = 0;  // 总步数限制（对齐 Python max_new_tokens per chunk）
+        const int max_steps_per_chunk = 30;  // Python default ~20-30 tokens per streaming_generate call
+
         while (jl < step_size && !llm_finish
                && !ctx_omni->break_event.load()
-               && !chunk_limit_reached)
+               && !chunk_limit_reached
+               && total_steps_in_chunk < max_steps_per_chunk)
         {
+            total_steps_in_chunk++;
             const char * tmp = nullptr;
             float *      hidden_states = nullptr;
             llama_token  sampled_token = 0;
@@ -10300,13 +10349,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             // Decide what token to feed to KV cache
             llama_token feed_token = sampled_token;
 
-            // Handle <|listen|> replacement (与 Python 对齐):
-            // Python: if last_id == listen_token_id and not current_turn_ended: replace with tts_bos
-            // [与 Python 对齐] 不限次数：current_turn_ended=False 时每次 listen 都替换
+            // Handle <|listen|> replacement (完全对齐 Python):
+            // Python: if last_id == listen_token_id and (not self.current_turn_ended): replace with tts_bos
+            // 替换后不 break，继续循环让模型生成下一个 token。
+            // Python 中 tts_bos 不是 terminator，所以替换后循环继续。
             if (token_type == OmniTokenType::LISTEN) {
                 if (!ctx_omni->current_turn_ended) {
                     if (ctx_omni->tts_bos_token_id >= 0) {
-                        print_with_timestamp("Duplex decode: LISTEN mid-turn → feed <|tts_bos|>\n");
                         feed_token = ctx_omni->tts_bos_token_id;
                         token_type = OmniTokenType::NORMAL;
                         tmp = "<|tts_bos|>";
@@ -10377,7 +10426,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
 
             // Normal token: mark turn as not ended (model is speaking)
-            if (token_type == OmniTokenType::NORMAL) {
+            // 但被替换的 <|tts_bos|> 不算真正说话，不应该重置 turn 状态
+            if (token_type == OmniTokenType::NORMAL && feed_token != ctx_omni->tts_bos_token_id) {
                 ctx_omni->current_turn_ended = false;
             }
             response += std::string(tmp);
