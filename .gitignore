@@ -30,3 +30,4 @@ demo/data/
 Thumbs.db
 core.*
 *.core
+build_new/

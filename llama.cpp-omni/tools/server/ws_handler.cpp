@@ -201,6 +201,15 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->duplex_mode = duplex_mode;
     octx->base_output_dir = output_dir;
 
+    // [对齐 Python] 全双工模式启用滑动窗口，防止 KV cache 过长导致模型退化
+    if (duplex_mode) {
+        octx->sliding_window_config.mode = "basic";
+        octx->sliding_window_config.high_water_tokens = 800;
+        octx->sliding_window_config.low_water_tokens = 600;
+    } else {
+        octx->sliding_window_config.mode = "off";
+    }
+
     octx->break_event.store(false);
     octx->current_turn_ended = true;  // [对齐 Python] 初始为 true（等待用户说话，不强制模型说）
     octx->llm_generation_done = false;
@@ -582,6 +591,13 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     octx->duplex_mode = duplex_mode;
     apply_session_config(p, octx, init);
 
+    // [对齐 Python] 全双工模式启用滑动窗口
+    if (duplex_mode) {
+        octx->sliding_window_config.mode = "basic";
+        octx->sliding_window_config.high_water_tokens = 800;
+        octx->sliding_window_config.low_water_tokens = 600;
+    }
+
     // Voice clone / system prompt
     if (!init.system_prompt.empty()) {
         octx->omni_assistant_prompt = init.system_prompt;
@@ -603,7 +619,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         llama_model * model,
                         llama_context * ctx,
                         omni_context *& shared_octx,
-                        std::mutex & octx_mutex) {
+                        std::mutex & octx_mutex,
+                        const std::string & mode_override) {
     const std::string temp_dir = (fs::temp_directory_path() / "omni_ws").string();
     fs::create_directories(temp_dir);
     int msg_counter = 0;
@@ -653,6 +670,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         // Fail-fast without session — just close
         ws.close();
         return;
+    }
+
+    if (!mode_override.empty()) {
+        parsed_init.mode = mode_override;
     }
 
     // ================================================================
@@ -806,7 +827,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         }
 
         if (msg_type != "input.append") {
-            // Unknown or invalid type after init → fail-fast
+            if (msg_type == "session.close") {
+                send_event(make_session_closed(session_id, "client_closed"));
+                break;
+            }
             LOG_ERR("WS /backend: unexpected message type '%s' from session %s\n",
                     msg_type.c_str(), session_id.c_str());
             fail_fast(session_id, "unexpected_message_type");
@@ -1296,10 +1320,6 @@ cleanup:
     // Step 4: WS disconnect — cleanup
     // ================================================================
     LOG_INF("WS /backend: session %s disconnected\n", session_id.c_str());
-
-    // Send session.closed (best-effort)
-    std::string close_ev = make_session_closed(session_id, "client_disconnected").dump();
-    ws.send(close_ev);
 
     // On disconnect, stop inference and recycle the shared context (via
     // omni_prepare_for_reuse) rather than freeing it — the model stays loaded

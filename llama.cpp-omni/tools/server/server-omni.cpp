@@ -372,7 +372,11 @@ int main(int argc, char ** argv) {
     };
     svr.WebSocket("/backend", ws_backend_handler);
     svr.WebSocket("/v1/worker/duplex", ws_backend_handler);
-    svr.WebSocket("/v1/worker/chat", ws_backend_handler);
+    svr.WebSocket("/v1/worker/chat", [&](const httplib::Request &, httplib::ws::WebSocket & ws) {
+        handle_ws_backend(ws, state.session_mgr, params,
+                          /*model*/nullptr, /*ctx*/nullptr,
+                          state.octx, state.octx_mutex, "turn_based");
+    });
 
     svr.Post("/sessions/:session_id/close", [&](const httplib::Request & req, httplib::Response & res) {
         std::string session_id = req.path_params.at("session_id");
