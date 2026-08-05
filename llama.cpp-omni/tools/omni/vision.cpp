@@ -13,7 +13,9 @@
 #endif
 
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -2311,10 +2313,12 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
     }
 
     // build the inference graph
+    auto t_build_begin = std::chrono::high_resolution_clock::now();
     ctx->debug_print_tensors.clear();
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = vision_image_build_graph(ctx, imgs);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
+    auto t_build_end = std::chrono::high_resolution_clock::now();
 
     // set inputs
     const auto & model   = ctx->model;
@@ -2504,7 +2508,16 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
         }
     }
 
+    auto t_vpm_begin = std::chrono::high_resolution_clock::now();
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
+    auto t_vpm_end = std::chrono::high_resolution_clock::now();
+    {
+        double build_ms = std::chrono::duration<double, std::milli>(t_build_end - t_build_begin).count();
+        double vpm_ms = std::chrono::duration<double, std::milli>(t_vpm_end - t_vpm_begin).count();
+        int n_splits = ggml_backend_sched_get_n_splits(ctx->sched.get());
+        fprintf(stderr, "[VPM_GRAPH_PROF] build+alloc=%.1fms graph_compute=%.1fms n_splits=%d\n",
+                build_ms, vpm_ms, n_splits);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LOG_ERR("%s: ggml_backend_sched_graph_compute failed with error %d\n", __func__, status);
         return false;
