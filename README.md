@@ -9,29 +9,33 @@
 | 框架 | llama.cpp-omni (tc-mb/llama.cpp-omni, master 分支) |
 | 模型 | MiniCPM-o 4.5 (Qwen3-8B backbone, 8.19B params) |
 | 编译 | CANN 后端, OpenSSL OFF, `--allow-shlib-undefined` |
-| NPU 分配 | CANN1(NPU 7) = LLM + TTS, CANN0(NPU 0) = VPM + T2W |
+| NPU 分配 | CANN1(NPU 7) = LLM + TTS, CANN0(NPU 0) = VPM + APM + T2W |
 
 ## 目录结构
 
 ```
 MINICPM-llama/
 ├── llama.cpp-omni/          # 源码 + 编译产物
-│   └── build/bin/            # llama-bench, llama-omni-server, specbench 等
+│   └── build/bin/            # llama-omni-server 等
 ├── MiniCPM-o-4_5-gguf/      # GGUF 模型 (仅保留 F16)
 │   ├── MiniCPM-o-4_5-F16.gguf       # LLM (16GB)
 │   ├── DFlash-Qwen3-8B-F16.gguf     # Draft 模型 (4.2GB)
 │   ├── vision/                       # 视觉编码器 (1.1GB)
 │   ├── audio/                        # 音频编码器 (0.6GB)
-│   ├── tts/                          # TTS + Projector (1.1GB + 15MB)
-│   └── token2wav-gguf/              # 声码器 (870MB)
+│   ├── tts/                          # TTS + Projector
+│   └── token2wav-gguf/              # 声码器 (~870MB)
 ├── demo/                    # 前端 + Gateway
 │   ├── gateway.py            # HTTPS 网关 (端口 8008)
 │   ├── static/omni/          # 视频双工前端
 │   └── certs/                # 自签名 SSL 证书
+├── tests/                    # 测试脚本
+│   ├── duplex_hotstart_prof.py  # 热启动性能测试
+│   ├── duplex_perf_measure.py   # 全双工性能测量
+│   └── speak_rtf_benchmark.py   # SPEAK RTF 基准测试
 └── README.md                 # 本文件
 ```
 
-## 快速启动（完整复现步骤）
+## 快速启动
 
 ### 1. 启动推理容器
 
@@ -41,10 +45,13 @@ docker run -d --name omni-spec --privileged \
   -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
   -v /usr/local/dcmi:/usr/local/dcmi \
   -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
+  -e ASCEND_RT_VISIBLE_DEVICES=0,7 \
   -p 28099:28099 \
   quay.io/ascend/cann:9.1.0-beta.1-910b-ubuntu22.04-py3.12 \
   bash -c "
     source /usr/local/Ascend/ascend-toolkit/set_env.sh
+    source /usr/local/Ascend/cann-9.1.0-beta.1/share/info/ascendnpu-ir/bin/set_env.sh
+    source /usr/local/Ascend/nnal/atb/set_env.sh
     export LD_LIBRARY_PATH=/workspace/MINICPM-llama/llama.cpp-omni/build/bin:\$LD_LIBRARY_PATH
     export GGML_CANN_WEIGHT_NZ=off
     export GGML_CANN_ACL_GRAPH=off
@@ -56,7 +63,7 @@ docker run -d --name omni-spec --privileged \
       -ngl 99 -ngld 99 -fa 1 \
       --spec-draft-n-max 1 --spec-type draft-simple \
       --no-spec-draft-backend-sampling \
-      --host 0.0.0.0 --port 28099 -c 32768 -np 4 --device CANN1
+      --host 0.0.0.0 --port 28099 -c 8192 -np 4 --device CANN1
   "
 ```
 
@@ -84,13 +91,42 @@ curl -X PUT http://localhost:8009/internal/workers/omni-spec \
 - 音频双工：`https://<server-ip>:8008/audio_duplex`
 - 单工对话：`https://<server-ip>:8008/half_duplex`
 
-（自签名证书，浏览器点"高级"→"继续前往"）
+## 性能数据（2026-08-05 实测，commit 7ba48eb）
 
-## 全双工关键参数（对齐 Realtime API DuplexConfig）
+### SPEAK 生成阶段各阶段耗时（热启动）
+
+| 阶段 | 耗时 | 设备 | 说明 |
+|------|------|------|------|
+| VPM graph_compute | 43ms | NPU 0 | CANN graph replay，每 3 帧 1 次 |
+| APM | 19ms | NPU 0 | Whisper encoder |
+| LLM prefill (fused) | 19ms | NPU 7 | 11 tokens |
+| LLM decode | 88ms | NPU 7 | 3 tokens × 19ms eval + 20ms overhead |
+| TTS audio_gen | 102ms | NPU 7 | 26 tokens × 3.9ms，ACL Graph replay |
+| T2M compute | 111ms | NPU 0 | 5×16 DiT blocks，ACL Graph replay |
+| VOC compute | 117ms | NPU 0 | HiFi-GAN-2，scale_bias NPU 原生 |
+| **T2W 总计** | **238ms** | NPU 0 | T2M + VOC + overhead |
+
+### SPEAK 生成阶段 RTF
+
+| 指标 | 值 |
+|------|-----|
+| T2W RTF (median) | 0.24 |
+| T2W RTF (min) | 0.23 |
+| SPEAK RTF (pipeline 稳态) | 0.24 |
+| SPEAK RTF (首响串行) | 0.45 |
+
+### 纯文本推理性能
+
+| 指标 | Baseline | Spec Decode | 提升 |
+|------|---------|-------------|------|
+| TG 吞吐 | 56.6 tok/s | 76.0 tok/s | +34% |
+| TPOT | 17.7 ms | 13.2 ms | -25% |
+
+## 全双工关键参数
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| temperature | 0.7 | 让模型能自主产生 turn_eos 停止说话 |
+| temperature | 0.7 | 采样温度 |
 | top_k | 20 | 采样范围 |
 | top_p | 0.8 | 核采样 |
 | repetition_penalty | 1.05 | 防重复 (window=512) |
@@ -99,52 +135,30 @@ curl -X PUT http://localhost:8009/internal/workers/omni-spec \
 | force_listen_count | 3 | 开头 3 帧强制 listen |
 | vision 帧率 | 每 3 帧 1 次 | 平衡音视频 token 比例 |
 | max_slice_nums (duplex) | 0 | 仅 overview，64 tokens/帧 |
-| 滑动窗口 high_water | 800 tokens | 超过触发清理 |
-| 滑动窗口 low_water | 600 tokens | 清理目标 |
+| 滑动窗口 high_water | 700 tokens | F16 精度退化阈值前裁剪 |
+| 滑动窗口 low_water | 300 tokens | 裁剪目标 |
+| n_ctx | 8192 | KV cache 容量 |
 
-## 性能数据（2026-08-04 实测）
-
-### 全链路 RTF
-
-| 阶段 | 耗时 | 设备 | 说明 |
-|------|------|------|------|
-| VPM（视觉编码） | ~200 ms/帧 | NPU 0 | 每 3 帧 1 次 |
-| APM（音频编码） | ~20 ms/帧 | CPU | Whisper encoder |
-| LLM prefill (fused) | ~20-50 ms/帧 | NPU 7 | 77 tokens (vision) 或 11 tokens (audio) |
-| LLM decode | ~20-50 ms/帧 | NPU 7 | 最多 20 text tokens |
-| TTS (audio tokens) | ~260 ms/chunk | NPU 7 | 26 tokens, ~10ms/token |
-| T2W (vocoder) | ~270 ms/chunk | NPU 0 | **RTF = 0.27** |
-| **全链路** | **~630 ms** | — | **RTF ≈ 0.63（实时可行）** |
-
-### 纯文本推理性能
-
-| 指标 | Baseline | Spec Decode | 提升 |
-|------|---------|-------------|------|
-| TG 吞吐 | 56.6 tok/s | **76.0 tok/s** | +34% |
-| TPOT | 17.7 ms | **13.2 ms** | -25% |
-| PP128 吞吐 | 3,946 tok/s | — | — |
-| 显存 | 16 GB | 20.2 GB | +4.2GB (draft) |
-
-## 全双工状态机（对齐 Python 参考实现）
+## 全双工状态机
 
 ### Duplex decode 循环（每帧 1 次）
 
 ```
 for j in range(max_new_speak_tokens_per_chunk=20):
     sample token
-    
+
     if token == listen AND NOT current_turn_ended:
         replace with tts_bos  (强制继续说话)
-    
+
     if token in [listen, chunk_eos, chunk_tts_eos]:
         break  (终止本帧)
-    
+
     feed token to KV cache
-    
+
     if token is normal text:
         current_turn_ended = False
         if len(text) >= 28: force chunk_eos; break
-    
+
     if token == turn_eos:
         current_turn_ended = True
 
@@ -160,43 +174,46 @@ after loop: feed </unit>, push TTS, sliding_window_enforce
 跨帧持久化：不在每帧重置
 ```
 
-## 源码修复汇总
+## 性能优化记录
 
-### 视频全双工修复 (0a6e2ac)
+### VPM 优化（232ms → 43ms，-82%）
 
-| 修复 | 说明 |
+| 优化 | Commit | 效果 |
+|------|--------|------|
+| Flash Attention 替换手动 attention | d0a6873 | 232ms → 203ms |
+| CANN ACL Graph 启用 | a4653aa | 203ms → 134ms |
+| ACL Graph 仅对 VPM 启用（避免 LLM/TTS 冲突） | ec674b9 | 修复崩溃 |
+
+### TTS 优化（310ms → 102ms，-67%）
+
+| 优化 | Commit | 效果 |
+|------|--------|------|
+| ACL Graph 启用（双工模式） | b50cabc | 250ms → 102ms |
+| 双工/单工模式分离 | f470f07 | 单工不崩溃 |
+
+### T2W 优化（272ms → 238ms，-13%）
+
+| 优化 | Commit | 效果 |
+|------|--------|------|
+| 常量持久化 + 去冗余 sync + 去 cache export | f2c1063 | 272ms → 261ms |
+| scale_bias(bias≠0) NPU 原生支持 | ad6d500 | VOC 114ms → 103ms |
+| T2W ACL Graph 启用 | 7ba48eb | T2M 148ms → 111ms |
+
+### LLM 配置
+
+| 配置 | 说明 |
 |------|------|
-| max_slice_nums=0 | duplex encoder 强制只 overview (64 tokens/帧) |
-| vision 帧率降采样 | 每 3 帧注入 1 次 vision |
-| WebSocket 路由 | 添加 /v1/worker/duplex 和 /v1/worker/chat |
-| Gateway ping_timeout | 60s 覆盖模型加载时间 |
-
-### 协议对齐修复 (43b6a20)
-
-| 修复 | 说明 |
-|------|------|
-| 采样参数 | temperature=0.7, top_k=20, top_p=0.8 |
-| 单层循环 | max_new_speak_tokens=20, j 无条件递增 |
-| 28 字符限制 | 文本超长强制 chunk_eos |
-| 滑动窗口 | basic 模式, high=800/low=600 |
-| session.close | 回复 session.closed |
-| mode_override | /v1/worker/chat 强制 turn_based |
-
-### CANN 底层修复
-
-| 修复 | 文件 | 效果 |
-|------|------|------|
-| T2W 线程 aclrtSetDevice | omni.cpp | TTS 声码器不再崩溃 |
-| GGML_OP_SQR 算子 | ggml-cann.cpp | Token2Wav SQR 不再断言失败 |
-| ACL graph 捕获 memcpy | ggml-cann.cpp | 捕获期间不 set_tensor |
+| Flash Attention 开启 | -fa 1，18ms/token |
+| ACL Graph 关闭 | 与 TTS 共享 CANN1，设备级 capture 冲突 |
+| 滑窗 high=700/low=300 | F16 softmax 在 n_past>770 时精度退化，滑窗在阈值前裁剪 |
 
 ## 已知限制
 
-1. **模型退化**：KV cache 过长（>800 tokens）时模型可能生成重复字符（如 `///`），滑动窗口缓解但不完全消除
-2. **自问自答**：listen→tts_bos 替换机制让模型在 current_turn_ended=False 时不能停，说完后可能自己提问。temperature=0.7 缓解
-3. **Gateway worker 卡住**：前端异常断开后 gateway 可能不释放 worker，重启 gateway 可恢复
-4. **首次连接慢**：模型加载需 ~12 秒（warmup 可解决但需额外 commit）
-5. **CANN 不支持 embedding output**：推测解码只能 n-max=1
+1. **F16 精度退化**：CANN Flash Attention 全程 F16 计算，n_past > ~770 时 softmax 精度不足导致模型输出 `///`。滑窗 high=700 在退化阈值前裁剪缓解
+2. **LLM ACL Graph 不可用**：LLM 和 TTS 共享 CANN1，ACL_MODEL_RI_CAPTURE_MODE_GLOBAL 是设备级 capture，会阻塞 TTS 的同步 memcpy
+3. **ODE steps 不可减少**：prompt_cache 用 n_timesteps=5 预计算，改为 3 会导致 cache shape 不匹配
+4. **Gateway worker 卡住**：前端异常断开后 gateway 可能不释放 worker，重启 gateway 可恢复
+5. **首次连接慢**：模型加载 + graph 编译需 ~30-40 秒
 
 ## 编译说明
 
@@ -213,13 +230,22 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--allow-shlib-undefined"
 
 cmake --build build --config Release -j$(nproc) \
-    --target llama-omni-server llama-bench specbench
+    --target omni llama-omni-server
 ```
 
 ## Git 历史
 
 ```
-43b6a20 fix: 对齐 Realtime API 协议 + 单工兼容 + 滑动窗口
+7ba48eb perf(t2w): 启用 T2W ACL Graph + 修复 ODE steps cache 兼容性
+ad6d500 perf(cann): 支持 ggml_scale_bias(bias≠0) 消除 Snake activation CPU fallback
+f2c1063 perf(t2w): 常量持久化 + 去除冗余同步和cache export
+f470f07 revert: 恢复 LLM Flash Attention，调整滑窗参数
+0acbf15 fix: 禁用 LLM Flash Attention 修复 F16 精度退化 + 启用 LLM ACL Graph
+b50cabc perf(tts): enable ACL graph for TTS via async memcpy during capture
+ec674b9 fix(vpm): enable ACL graph only for VPM, not LLM
+a4653aa perf(vpm): enable CANN graph + add VPM profiling
+d0a6873 perf(vpm): enable Flash Attention for ViT self-attention
+39bec02 fix: 对齐 Realtime API 协议 + 单工兼容 + 滑动窗口
 0a6e2ac fix: 视频全双工推理修复
 a22ac4a fix: 对齐 Python 参考实现的 turn_eos 处理逻辑
 837c352 tune: force_listen=1, listen_replace_count=1, TTS n_ctx=4096, buffer=400ms
