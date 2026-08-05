@@ -6770,8 +6770,13 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     double _voc_upload = 0, _voc_compute = 0;
     {
         omni::flow::profile::ScopeTimer _t("voc.upload");
-        model->hg2->gen.dsp.hg_stft16_params_upload_consts(model->backend);
-        model->hg2->gen.source_nsf.sine_gen.hg_sine_gen2_upload_consts(model->backend);
+        // [P1] 常量持久化：STFT/sine 常量只在首次上传，后续复用
+        static bool voc_consts_uploaded = false;
+        if (!voc_consts_uploaded) {
+            model->hg2->gen.dsp.hg_stft16_params_upload_consts(model->backend);
+            model->hg2->gen.source_nsf.sine_gen.hg_sine_gen2_upload_consts(model->backend);
+            voc_consts_uploaded = true;
+        }
         hg_backend_tensor_set(model->backend, speech_upload_tcb, speech_feat_bct.data(),
                                                  speech_feat_bct.size() * sizeof(float));
         if (Tc > 0) {
@@ -8023,9 +8028,10 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         if (st != GGML_STATUS_SUCCESS) {
             return false;
         }
-        if (runner_backend_is_device(loader_.backend())) {
-            ggml_backend_synchronize(loader_.backend());
-        }
+        // [P3] 去除冗余 sync：后续 ggml_backend_tensor_get 会隐式同步
+        // if (runner_backend_is_device(loader_.backend())) {
+        //     ggml_backend_synchronize(loader_.backend());
+        // }
         _t2m_compute = _t.elapsed_ms();
     }
     {
@@ -8044,7 +8050,9 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         runner_ctb_to_bct(feat_ctb, C, T, Bb, mel_bct_out);
     }
     cache_out.n_timesteps = n_timesteps;
-    if (export_caches_to_host_) {
+    // [P4] GGUF 路径不需要 export cache 到 host（仅 ANE 路径需要）
+    // 4 次 D2H 读取 cache tensor 每次浪费 ~5ms
+    if (false && export_caches_to_host_) {
         cache_out.conformer_cnn_ne = { sess_->conf_cnn_cache->ne[0], sess_->conf_cnn_cache->ne[1],
                                        sess_->conf_cnn_cache->ne[2] };
         cache_out.conformer_att_ne = { sess_->conf_att_cache->ne[0], sess_->conf_att_cache->ne[1],
