@@ -1339,13 +1339,7 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
-        if (g_cann_capture_depth > 0) {
-            // During ACL graph capture, use async memcpy (can be captured into the graph)
-            // Use default stream (nullptr) — CANN will use the current thread's stream
-            ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE, nullptr));
-        } else {
-            ACL_CHECK(aclrtMemcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
-        }
+        ACL_CHECK(aclrtMemcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
         g_memcpy_prof.record(1, size);  // H2D
         return;
     }

@@ -4280,13 +4280,33 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         llama_context_params ctx_params = common_context_params_to_llama(*params);
         ctx_params.n_ctx                = params->n_ctx;
-        
+
+        // [F16 精度修复] 禁用 LLM 的 Flash Attention
+        // CANN FusedInferAttentionScoreV2 全程 F16 计算，n_past > ~770 时 softmax 精度不足
+        // 导致模型退化为 ///。手动 attention 的 softmax 在 F32 中计算，彻底消除精度问题。
+        ctx_params.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+
+        // [性能优化] 启用 LLM 的 ACL Graph
+        // 禁用 FA 后每层多了 3 个 op（KQ matmul + softmax + KQV matmul），
+        // ACL Graph 将所有 op 合并为 1 次 graph launch，消除 per-op 调度开销。
+        // LLM 使用普通 token 输入（非 batch.embd），不会触发 TTS 那样的 set_tensor 崩溃。
+        const char * saved_llm_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
+        setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+
         ctx_llama = llama_new_context_with_model(model, ctx_params);
+
+        // 恢复环境变量（TTS/APM/VPM 各有自己的 override）
+        if (saved_llm_acl_graph) {
+            setenv("GGML_CANN_ACL_GRAPH", saved_llm_acl_graph, 1);
+        } else {
+            unsetenv("GGML_CANN_ACL_GRAPH");
+        }
+
         if (ctx_llama == NULL) {
             LOG_ERR("%s: error: failed to create the llama_context\n" , __func__);
             return NULL;
         }
-        ctx_omni->owns_model = true;  // 拥有模型，omni_free 时需要释放
+        ctx_omni->owns_model = true;
     }
     
     // [对齐 Realtime API 协议] 采样参数
@@ -4319,11 +4339,15 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         
         // TTS 模型使用独立的上下文参数
-        // TTS 使用 batch.embd（embedding 输入），ACL Graph capture 期间需要 async memcpy。
-        // ggml_backend_cann_buffer_set_tensor 已修改为在 capture 期间使用 aclrtMemcpyAsync。
-        // 只对 TTS 开启 ACL Graph（LLM 保持 off 避免 head_code 等同步操作冲突）
+        // 双工模式下 TTS 只做 single-token decode（graph 结构固定），启用 ACL Graph
+        // 可将 250ms/chunk 降到 ~120ms。单工模式有 prefill（多 token，graph 结构变化），
+        // ACL Graph capture 会导致同步 memcpy 崩溃，保持关闭。
         const char * saved_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
-        setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+        if (duplex_mode) {
+            setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+        } else {
+            setenv("GGML_CANN_ACL_GRAPH", "off", 1);
+        }
 
         llama_context_params tts_ctx_params = common_context_params_to_llama(*params);
         // TTS 实际只用 ~200 token（condition + audio tokens），大幅减小 n_ctx 可减少

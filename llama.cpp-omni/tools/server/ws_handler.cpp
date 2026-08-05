@@ -202,10 +202,12 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->base_output_dir = output_dir;
 
     // [对齐 Python] 全双工模式启用滑动窗口，防止 KV cache 过长导致模型退化
+    // CANN Flash Attention 使用 F16 内部计算，n_past > ~770 时 softmax 精度不足
+    // 导致模型输出退化为 ///。滑窗在退化阈值前裁剪 KV cache。
     if (duplex_mode) {
         octx->sliding_window_config.mode = "basic";
         octx->sliding_window_config.high_water_tokens = 800;
-        octx->sliding_window_config.low_water_tokens = 600;
+        octx->sliding_window_config.low_water_tokens = 500;
     } else {
         octx->sliding_window_config.mode = "off";
     }
@@ -595,7 +597,7 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     if (duplex_mode) {
         octx->sliding_window_config.mode = "basic";
         octx->sliding_window_config.high_water_tokens = 800;
-        octx->sliding_window_config.low_water_tokens = 600;
+        octx->sliding_window_config.low_water_tokens = 500;
     }
 
     // Voice clone / system prompt
@@ -1290,10 +1292,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // audio queue handles continuous playback, and skipping drain
             // eliminates the inter-chunk gap that causes stuttering.
             if (octx->use_tts && !full_text.empty()) {
+                const auto t_drain_start = std::chrono::steady_clock::now();
                 if (!omni_duplex_drain_tts_audio(octx, /*max_wait_ms*/15000, /*idle_ms*/50)) {
                     LOG_WRN("WS /backend: timed out waiting for TTS audio drain (full-duplex) for session %s\n",
                             session_id.c_str());
                 }
+                LOG_INF("[prof] ws frame: prefill=%.1fms generate=%.1fms drain=%.1fms total=%.1fms text=%zu\n",
+                        prefill_ms, generate_ms,
+                        elapsed_ms(t_drain_start),
+                        elapsed_ms(t_request_start), full_text.size());
             }
 
             bool emitted_audio = false;
