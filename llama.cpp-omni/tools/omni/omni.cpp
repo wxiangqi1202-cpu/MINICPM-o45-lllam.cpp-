@@ -4281,26 +4281,9 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         llama_context_params ctx_params = common_context_params_to_llama(*params);
         ctx_params.n_ctx                = params->n_ctx;
 
-        // [F16 精度修复] 禁用 LLM 的 Flash Attention
-        // CANN FusedInferAttentionScoreV2 全程 F16 计算，n_past > ~770 时 softmax 精度不足
-        // 导致模型退化为 ///。手动 attention 的 softmax 在 F32 中计算，彻底消除精度问题。
-        ctx_params.flash_attn_type      = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-
-        // [性能优化] 启用 LLM 的 ACL Graph
-        // 禁用 FA 后每层多了 3 个 op（KQ matmul + softmax + KQV matmul），
-        // ACL Graph 将所有 op 合并为 1 次 graph launch，消除 per-op 调度开销。
-        // LLM 使用普通 token 输入（非 batch.embd），不会触发 TTS 那样的 set_tensor 崩溃。
-        const char * saved_llm_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
-        setenv("GGML_CANN_ACL_GRAPH", "on", 1);
-
+        // LLM 使用 Flash Attention（-fa 1），ACL Graph 关闭
+        // 滑窗 high=700 在 F16 精度退化阈值前裁剪 KV cache
         ctx_llama = llama_new_context_with_model(model, ctx_params);
-
-        // 恢复环境变量（TTS/APM/VPM 各有自己的 override）
-        if (saved_llm_acl_graph) {
-            setenv("GGML_CANN_ACL_GRAPH", saved_llm_acl_graph, 1);
-        } else {
-            unsetenv("GGML_CANN_ACL_GRAPH");
-        }
 
         if (ctx_llama == NULL) {
             LOG_ERR("%s: error: failed to create the llama_context\n" , __func__);

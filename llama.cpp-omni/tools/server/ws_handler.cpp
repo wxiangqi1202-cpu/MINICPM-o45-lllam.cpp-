@@ -206,8 +206,8 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     // 导致模型输出退化为 ///。滑窗在退化阈值前裁剪 KV cache。
     if (duplex_mode) {
         octx->sliding_window_config.mode = "basic";
-        octx->sliding_window_config.high_water_tokens = 800;
-        octx->sliding_window_config.low_water_tokens = 500;
+        octx->sliding_window_config.high_water_tokens = 700;
+        octx->sliding_window_config.low_water_tokens = 300;
     } else {
         octx->sliding_window_config.mode = "off";
     }
@@ -596,8 +596,8 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     // [对齐 Python] 全双工模式启用滑动窗口
     if (duplex_mode) {
         octx->sliding_window_config.mode = "basic";
-        octx->sliding_window_config.high_water_tokens = 800;
-        octx->sliding_window_config.low_water_tokens = 500;
+        octx->sliding_window_config.high_water_tokens = 700;
+        octx->sliding_window_config.low_water_tokens = 300;
     }
 
     // Voice clone / system prompt
