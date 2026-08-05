@@ -76,6 +76,39 @@
 // Thread-local variable to record the current device of this thread.
 thread_local int g_current_cann_device = -1;
 
+// [MEMCPY_PROF] 追踪 aclrtMemcpy 调用来源
+struct MemcpyProf {
+    std::atomic<int> h2d_count{0};
+    std::atomic<int> d2h_count{0};
+    std::atomic<int> d2d_count{0};
+    std::atomic<long long> h2d_bytes{0};
+    std::atomic<long long> d2h_bytes{0};
+    std::atomic<long long> d2d_bytes{0};
+    std::atomic<int> call_count{0};
+    int skip_count = 10;
+    int collect_count = 20;
+    void record(int dir, size_t size) {
+        int c = call_count.fetch_add(1);
+        if (c < skip_count || c >= skip_count + collect_count) return;
+        switch (dir) {
+            case 1: h2d_count++; h2d_bytes += size; break;
+            case 2: d2h_count++; d2h_bytes += size; break;
+            case 3: d2d_count++; d2d_bytes += size; break;
+        }
+        if (c + 1 == skip_count + collect_count) {
+            fprintf(stderr, "\n[MEMCPY_PROF] ===== memcpy stats (calls %d-%d) =====\n", skip_count, skip_count + collect_count - 1);
+            fprintf(stderr, "[MEMCPY_PROF] H2D: count=%d total=%.1fMB avg=%.1fKB\n",
+                    h2d_count.load(), h2d_bytes.load()/1048576.0, h2d_count.load() > 0 ? h2d_bytes.load()/1024.0/h2d_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] D2H: count=%d total=%.1fMB avg=%.1fKB\n",
+                    d2h_count.load(), d2h_bytes.load()/1048576.0, d2h_count.load() > 0 ? d2h_bytes.load()/1024.0/d2h_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] D2D: count=%d total=%.1fMB avg=%.1fKB\n",
+                    d2d_count.load(), d2d_bytes.load()/1048576.0, d2d_count.load() > 0 ? d2d_bytes.load()/1024.0/d2d_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] ===== end =====\n\n");
+        }
+    }
+};
+static MemcpyProf g_memcpy_prof;
+
 /**
  * @brief Set the CANN device to be used.
  *
@@ -1306,7 +1339,14 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
 
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
-        ACL_CHECK(aclrtMemcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
+        if (g_cann_capture_depth > 0) {
+            // During ACL graph capture, use async memcpy (can be captured into the graph)
+            // Use default stream (nullptr) — CANN will use the current thread's stream
+            ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE, nullptr));
+        } else {
+            ACL_CHECK(aclrtMemcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
+        }
+        g_memcpy_prof.record(1, size);  // H2D
         return;
     }
 
@@ -1389,9 +1429,11 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     if (!need_transform(tensor->type)) {
         ACL_CHECK(aclrtMemcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
+        g_memcpy_prof.record(2, size);  // D2H
     } else {
         void * transform_buffer = malloc(size);
         ACL_CHECK(aclrtMemcpy(transform_buffer, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
+        g_memcpy_prof.record(2, size);  // D2H
         ggml_backend_cann_transform_back(tensor, transform_buffer, data);
         free(transform_buffer);
     }
@@ -2106,6 +2148,7 @@ static void ggml_backend_cann_set_tensor_async(ggml_backend_t backend,
 
     ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE,
                                cann_ctx->stream()));
+    g_memcpy_prof.record(1, size);  // H2D
 }
 
 /**
@@ -2132,6 +2175,7 @@ static void ggml_backend_cann_get_tensor_async(ggml_backend_t      backend,
 
     ACL_CHECK(aclrtMemcpyAsync(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST,
                                cann_ctx->stream()));
+    g_memcpy_prof.record(2, size);  // D2H
 }
 
 /**
@@ -2295,10 +2339,13 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
 
     if (!use_cann_graph || cann_graph_capture_required) {
         // [OP_TYPE_PROF] 按算子类型累计耗时
+        // 热启动模式：跳过前 100 次（warmup），采集 100-200 次（热启动）
         struct OpTiming { double total_ms = 0; int count = 0; };
         static std::map<ggml_op, OpTiming> op_timings;
         static int prof_call_count = 0;
-        bool do_prof = (prof_call_count < 3);
+        static int prof_skip = 10;  // 跳过前 10 次（warmup）
+        static int prof_collect = 20;  // 采集 20 次
+        bool do_prof = (prof_call_count >= prof_skip && prof_call_count < prof_skip + prof_collect);
         prof_call_count++;
 
         for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -2348,13 +2395,14 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             }
         }
 
-        // [OP_TYPE_PROF] 打印结果（第3次调用后）
-        if (prof_call_count == 3) {
+        // [OP_TYPE_PROF] 打印结果（热启动采集结束后）
+        if (prof_call_count == prof_skip + prof_collect) {
             std::vector<std::pair<ggml_op, OpTiming>> sorted(op_timings.begin(), op_timings.end());
             std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
                 return a.second.total_ms > b.second.total_ms;
             });
-            std::fprintf(stderr, "\n[OP_TYPE_PROF] ===== per-op-type timing (3 calls accumulated) =====\n");
+            std::fprintf(stderr, "\n[OP_TYPE_PROF] ===== per-op-type timing (hot-start, calls %d-%d) =====\n",
+                         prof_skip, prof_skip + prof_collect - 1);
             double grand_total = 0;
             for (auto & [op, t] : sorted) {
                 double avg = t.count > 0 ? t.total_ms / t.count : 0;
@@ -2377,8 +2425,32 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             g_cann_capture_depth--;
         }
 
-        // Execute CANN graph
-        ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+        // [GRAPH_PROF] CANN graph 执行计时（热启动）
+        static int g_graph_prof_count = 0;
+        static double g_graph_prof_total_ms = 0.0;
+        static int g_graph_prof_skip = 10;
+        static int g_graph_prof_collect = 50;
+        bool do_graph_prof = (g_graph_prof_count >= g_graph_prof_skip &&
+                              g_graph_prof_count < g_graph_prof_skip + g_graph_prof_collect);
+        g_graph_prof_count++;
+
+        if (do_graph_prof) {
+            auto t0 = std::chrono::steady_clock::now();
+            ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+            ACL_CHECK(aclrtSynchronizeStream(cann_ctx->stream()));
+            auto t1 = std::chrono::steady_clock::now();
+            g_graph_prof_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        } else {
+            ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+        }
+
+        if (g_graph_prof_count == g_graph_prof_skip + g_graph_prof_collect) {
+            fprintf(stderr, "\n[GRAPH_PROF] ===== CANN graph execution timing (hot-start, calls %d-%d) =====\n",
+                    g_graph_prof_skip, g_graph_prof_skip + g_graph_prof_collect - 1);
+            fprintf(stderr, "[GRAPH_PROF] graph_exec: count=%d total=%.1fms avg=%.2fms\n",
+                    g_graph_prof_collect, g_graph_prof_total_ms, g_graph_prof_total_ms / g_graph_prof_collect);
+            fprintf(stderr, "[GRAPH_PROF] ===== end =====\n\n");
+        }
     }
 #endif  // USE_ACL_GRAPH
 }

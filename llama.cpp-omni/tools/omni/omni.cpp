@@ -4319,10 +4319,11 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
         
         // TTS 模型使用独立的上下文参数
-        // TTS 使用 batch.embd（embedding 输入），ACL Graph 捕获不支持同步内存拷贝，
-        // 创建 TTS context 前临时关闭 ACL Graph，LLM context 已创建保持开启
+        // TTS 使用 batch.embd（embedding 输入），ACL Graph capture 期间需要 async memcpy。
+        // ggml_backend_cann_buffer_set_tensor 已修改为在 capture 期间使用 aclrtMemcpyAsync。
+        // 只对 TTS 开启 ACL Graph（LLM 保持 off 避免 head_code 等同步操作冲突）
         const char * saved_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
-        setenv("GGML_CANN_ACL_GRAPH", "off", 1);
+        setenv("GGML_CANN_ACL_GRAPH", "on", 1);
 
         llama_context_params tts_ctx_params = common_context_params_to_llama(*params);
         // TTS 实际只用 ~200 token（condition + audio tokens），大幅减小 n_ctx 可减少
@@ -4335,7 +4336,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         // 注意: has_logits 仍为 true, 但通过设置 batch.logits=NULL 可以跳过 logits D2H
         llama_context * ctx_tts_llama = llama_new_context_with_model(tts_model, tts_ctx_params);
 
-        // 恢复 ACL Graph 设置（LLM 已创建，TTS context 已用 off 创建）
+        // 恢复 ACL Graph 设置（TTS context 已用 on 创建，LLM 保持 off）
         if (saved_acl_graph) {
             setenv("GGML_CANN_ACL_GRAPH", saved_acl_graph, 1);
         } else {
