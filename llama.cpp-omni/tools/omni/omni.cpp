@@ -324,6 +324,9 @@ struct LLMOut {
     // 此状态随数据一起传递，避免全局状态 current_turn_ended 的时序问题
     // 只有当 LLM 检测到 TURN_EOS/TTS_EOS/EOS 时才设置为 true
     bool is_end_of_turn = false;
+
+    // [prof] 入队时间戳，用于测量 TTS 队列等待
+    std::chrono::steady_clock::time_point enqueue_time;
 };
 
  struct TTSThreadInfo{
@@ -4032,12 +4035,16 @@ struct DuplexEncodeReq {
     std::string img_fname;
     int         index;
     int         max_slice_nums;  // -1 = 使用全局
+    // [prof] 入队时间戳
+    std::chrono::steady_clock::time_point enqueue_time;
 };
 
 struct DuplexPrefillPacket {
     std::vector<std::vector<float>> vision_embed;  // [0]=overview, [1..]=slices
     std::vector<float>              audio_embed;
     int                             index = 0;
+    // [prof] 入队时间戳
+    std::chrono::steady_clock::time_point enqueue_time;
 };
 
 struct DuplexDecodeReq {
@@ -4474,7 +4481,18 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     if (media_type == 2) {
         LOG_INF("init vision....");
         const char * vision_path = ctx_omni->params->vpm_model.c_str();
+        // VPM 使用独立 CANN backend 实例，启用 ACL graph 可将 324 次算子调度
+        // 合并为 1 次 graph launch（160ms -> 41ms）。
+        // 但 LLM 的 CANN1 设备不能开 ACL graph（会导致 TTS head_code 的同步
+        // memcpy 在 capture 模式下崩溃），所以只对 VPM 临时开启。
+        const char * saved_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
+        setenv("GGML_CANN_ACL_GRAPH", "on", 1);
         auto * ctx_vision = vision_init(vision_path, vision_context_params{true, GGML_LOG_LEVEL_INFO, nullptr});
+        if (saved_acl_graph) {
+            setenv("GGML_CANN_ACL_GRAPH", saved_acl_graph, 1);
+        } else {
+            unsetenv("GGML_CANN_ACL_GRAPH");
+        }
         ctx_omni->ctx_vision = ctx_vision;
 
         // 🔧 [batch encode 开关] 由 common_params 控制（默认关闭）
@@ -6033,12 +6051,17 @@ static bool generate_audio_tokens_local(
         print_with_timestamp("TTS Local: chunk %d - keeping KV cache, n_past_tts=%d\n", chunk_idx, n_past_tts);
     }
     // 使用包含 audio_bos 的 condition 进行 prefill
+    auto _tts_prefill_begin = std::chrono::high_resolution_clock::now();
     if (!prefill_with_emb_tts(ctx_omni, params, 
                               condition_with_bos.data(),
                               n_tokens_with_bos, params->n_batch, &n_past_tts)) {
         LOG_ERR("TTS Local: prefill_with_emb_tts failed\n");
         return false;
     }
+    auto _tts_prefill_end = std::chrono::high_resolution_clock::now();
+    print_with_timestamp("[prof] tts prefill n_tokens=%d n_past=%d ms=%.1f\n",
+        n_tokens_with_bos, n_past_tts,
+        std::chrono::duration<double, std::milli>(_tts_prefill_end - _tts_prefill_begin).count());
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
     
     // 2. Create sampler for TTS with correct TTS sampling parameters
@@ -6649,8 +6672,15 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             accumulated_is_end_of_turn = false;
             
             // 累积所有队列中的数据
+            std::chrono::steady_clock::time_point tts_dequeue_begin = std::chrono::steady_clock::now();
+            std::chrono::steady_clock::time_point oldest_llm_enqueue = tts_dequeue_begin;
+            bool have_llm_enqueue = false;
             while (!queue.empty()) {
                 LLMOut *llm_out = queue.front();
+                if (!have_llm_enqueue || llm_out->enqueue_time < oldest_llm_enqueue) {
+                    oldest_llm_enqueue = llm_out->enqueue_time;
+                    have_llm_enqueue = true;
+                }
                 llm_finish |= llm_out->llm_finish;
                 bool item_is_eot = llm_out->is_end_of_turn;
                 accumulated_is_end_of_turn |= item_is_eot;
@@ -6681,6 +6711,13 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             ctx_omni->tts_thread_info->processing.store(true);
             lock.unlock();
             ctx_omni->tts_thread_info->cv.notify_all();
+
+            // [prof] TTS 队列等待时间
+            if (have_llm_enqueue) {
+                double tts_queue_wait_ms = std::chrono::duration<double, std::milli>(
+                    tts_dequeue_begin - oldest_llm_enqueue).count();
+                print_with_timestamp("[prof] tts queue_wait=%.1fms\n", tts_queue_wait_ms);
+            }
             
             // 双工模式：如果有新数据，继续处理
             // (processing already set inside lock to prevent drain race)
@@ -6874,7 +6911,8 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             const int tts_n_embd = llama_n_embd(llama_get_model(ctx_omni->ctx_tts_llama));
             std::vector<float> merged_embeddings;
             bool merged_success = false;
-            
+
+            auto _t_emb_begin = std::chrono::high_resolution_clock::now();
             if (ctx_omni->emb_text_weight && ctx_omni->projector_semantic_linear1_weight) {
                 // Step 1: emb_text
                 std::vector<float> llm_embeds(n_tokens_filtered * tts_n_embd, 0.0f);
@@ -7014,10 +7052,18 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     n_tokens_filtered = 0;
                 }
                 
+                auto _t_emb_end = std::chrono::high_resolution_clock::now();
+                double emb_ms = std::chrono::duration<double, std::milli>(_t_emb_end - _t_emb_begin).count();
+
                 ctx_omni->tts_thread_info->processing.store(true);
+                auto _t_tts_begin = std::chrono::high_resolution_clock::now();
                 bool tts_gen_success = generate_audio_tokens_local(ctx_omni, params, merged_embeddings,
                                                 n_tokens_filtered, tts_n_embd, current_chunk_idx,
                                                 audio_tokens_out, is_end_of_turn, tts_wav_output_dir);
+                auto _t_tts_end = std::chrono::high_resolution_clock::now();
+                double tts_gen_ms = std::chrono::duration<double, std::milli>(_t_tts_end - _t_tts_begin).count();
+                print_with_timestamp("[prof] tts chunk_idx=%d n_tokens=%d emb_proj=%.1fms audio_gen=%.1fms audio_tokens=%zu\n",
+                    current_chunk_idx, n_tokens_filtered, emb_ms, tts_gen_ms, audio_tokens_out.size());
                 
                 if (tts_gen_success) {
                     all_audio_tokens.insert(all_audio_tokens.end(), audio_tokens_out.begin(), audio_tokens_out.end());
@@ -9746,6 +9792,8 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         const bool has_aud = !req->aud_fname.empty();
 
         auto t_enc_begin = std::chrono::high_resolution_clock::now();
+        double enc_queue_wait_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - req->enqueue_time).count();
 
         // 全双工视频模式下强制 max_slice_nums=0（只保留 overview，64 tokens/帧）。
         // 原因：
@@ -9815,13 +9863,14 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         double enc_wall_ms = std::chrono::duration<double, std::milli>(t_enc_end - t_enc_begin).count();
 
         print_with_timestamp(
-            "[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms parallel_savings=%.1fms\n",
+            "[prof] encoder index=%d VPM=%.1fms APM=%.1fms wall=%.1fms parallel_savings=%.1fms queue_wait=%.1fms\n",
             req->index, vpm_ms, apm_ms, enc_wall_ms,
-            (vpm_ms + apm_ms) - enc_wall_ms);
+            (vpm_ms + apm_ms) - enc_wall_ms, enc_queue_wait_ms);
 
         delete req;
 
         // ---- push to llm prefill_queue ----
+        packet->enqueue_time = std::chrono::steady_clock::now();
         {
             std::unique_lock<std::mutex> lk(dup->llm_mtx);
             dup->llm_cv.wait(lk, [&]{
@@ -10297,6 +10346,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     std::vector<llama_token> chunk_token_ids;
     std::vector<float>       chunk_hidden_states;
 
+    // [prof] per-token decode timing
+    double prof_sample_total_ms = 0.0;
+    double prof_eval_total_ms   = 0.0;
+    int    prof_token_count     = 0;
+
     for (int j = 0; j < max_new_tokens_per_unit && !llm_finish; j++) {
         if (ctx_omni->break_event.load()) {
             llm_finish = true;
@@ -10317,9 +10371,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         float *      hidden_states = nullptr;
         llama_token  sampled_token = 0;
 
+        auto _t_sample_begin = std::chrono::high_resolution_clock::now();
         tmp = llama_loop_with_hidden_and_token(
             ctx_omni, params, ctx_omni->ctx_sampler,
             ctx_omni->n_past, hidden_states, sampled_token);
+        auto _t_sample_end = std::chrono::high_resolution_clock::now();
 
         if (tmp == nullptr) {
             LOG_ERR("Duplex decode: llama_loop returned nullptr\n");
@@ -10367,7 +10423,12 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         // Feed token to KV cache
         if (token_type != OmniTokenType::TTS_EOS && token_type != OmniTokenType::EOS) {
+            auto _t_eval_begin = std::chrono::high_resolution_clock::now();
             eval_id_with_hidden(ctx_omni, params, feed_token, &ctx_omni->n_past, hidden_states);
+            auto _t_eval_end = std::chrono::high_resolution_clock::now();
+            prof_sample_total_ms += std::chrono::duration<double, std::milli>(_t_sample_end - _t_sample_begin).count();
+            prof_eval_total_ms   += std::chrono::duration<double, std::milli>(_t_eval_end - _t_eval_begin).count();
+            prof_token_count++;
         }
 
         // Normal speak token 处理
@@ -10459,6 +10520,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         && (!chunk_token_ids.empty() || !response.empty() || llm_finish))
     {
         LLMOut * llm_out = new LLMOut();
+        llm_out->enqueue_time = std::chrono::steady_clock::now();
         std::string tts_text = response;
         {
             size_t pos = tts_text.find("<|tts_bos|>");
@@ -10534,6 +10596,13 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         "[prof] llm decode n_past=%d->%d tokens=%d ms=%.1f listen=%d\n",
         n_past_dec_0, ctx_omni->n_past, ctx_omni->n_past - n_past_dec_0,
         dec_ms, (int)ctx_omni->ended_with_listen.load());
+    if (prof_token_count > 0) {
+        print_with_timestamp(
+            "[prof] llm decode per-token: count=%d sample=%.1fms eval=%.1fms sample_avg=%.1fms eval_avg=%.1fms overhead=%.1fms\n",
+            prof_token_count, prof_sample_total_ms, prof_eval_total_ms,
+            prof_sample_total_ms / prof_token_count, prof_eval_total_ms / prof_token_count,
+            dec_ms - prof_sample_total_ms - prof_eval_total_ms);
+    }
     return true;
 }
 
@@ -10627,10 +10696,13 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
             dup->llm_cv.notify_all();  // encoder 在等 prefill_queue 腾位
 
             if (packet) {
+                double prefill_queue_wait_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - packet->enqueue_time).count();
                 // Stage 3: 先试 fused（1 次 llama_decode），失败回退到老 5-7 段路径。
                 if (!duplex_do_prefill_one_fused(ctx_omni, params, packet, hidden_size)) {
                     duplex_do_prefill_one(ctx_omni, params, packet, hidden_size);
                 }
+                print_with_timestamp("[prof] llm_thread: prefill_queue_wait=%.1fms\n", prefill_queue_wait_ms);
                 delete packet;
                 dup->in_flight_prefill.fetch_sub(1);
                 dup->in_flight_cv.notify_all();
@@ -10670,6 +10742,7 @@ static bool duplex_prefill(omni_context * ctx_omni,
     req->img_fname      = img_fname;
     req->index          = index;
     req->max_slice_nums = max_slice_nums;
+    req->enqueue_time   = std::chrono::steady_clock::now();
 
     {
         std::unique_lock<std::mutex> lk(dup->encoder_mtx);
