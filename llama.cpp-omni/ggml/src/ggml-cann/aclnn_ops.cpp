@@ -507,7 +507,18 @@ void ggml_cann_scale(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     acl_tensor_ptr acl_src = ggml_cann_create_tensor(src);
     acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst);
 
-    GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+    // [NPU 优化] 支持 ggml_scale_bias (bias≠0): 先 Muls(src, scale, dst) 再 Adds(dst, bias, dst)
+    float bias;
+    memcpy(&bias, (const float *) dst->op_params + 1, sizeof(float));
+    if (bias != 0.0f) {
+        GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+        acl_scalar_ptr bias_scalar = ggml_cann_create_scalar(&bias, aclDataType::ACL_FLOAT);
+        float alpha_val = 1.0f;
+        acl_scalar_ptr alpha_scalar = ggml_cann_create_scalar(&alpha_val, aclDataType::ACL_FLOAT);
+        GGML_CANN_CALL_ACLNN_OP(ctx, Adds, acl_dst.get(), bias_scalar.get(), alpha_scalar.get(), acl_dst.get());
+    } else {
+        GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+    }
 }
 
 void ggml_cann_argsort(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
