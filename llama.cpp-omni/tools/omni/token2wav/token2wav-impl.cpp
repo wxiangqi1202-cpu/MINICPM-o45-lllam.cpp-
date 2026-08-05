@@ -6755,6 +6755,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     ggml_tensor * wave_t_b    = nullptr;
     ggml_tensor * source_t1_b = nullptr;
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, GGML_DEFAULT_GRAPH_SIZE * 256, false);
+    double _voc_build_alloc = 0;
     {
         omni::flow::profile::ScopeTimer _t("voc.build_alloc");
         if (!voc_hg2_runner_build_graph(ctx, gf, speech_feat_c80_t_b, cache_source_t1_b, &wave_t_b, &source_t1_b)) {
@@ -6766,6 +6767,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
             ggml_free(ctx);
             return false;
         }
+        _voc_build_alloc = _t.elapsed_ms();
     }
     double _voc_upload = 0, _voc_compute = 0;
     {
@@ -6816,8 +6818,8 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     {
         static int _voc_sub_count = 0;
         if (_voc_sub_count < 15) {
-            std::fprintf(stderr, "[T2W_VOC_SUB] #%d voc_upload=%.2f voc_compute=%.2fms\n",
-                         _voc_sub_count, _voc_upload, _voc_compute);
+            std::fprintf(stderr, "[T2W_VOC_SUB] #%d build_alloc=%.2f voc_upload=%.2f voc_compute=%.2fms\n",
+                         _voc_sub_count, _voc_build_alloc, _voc_upload, _voc_compute);
             _voc_sub_count++;
         }
     }
@@ -8370,9 +8372,10 @@ bool flowGGUFModelRunner::init_from_host_caches(const flowStreamCacheHost & cach
         return false;
     }
     if (cache_host.n_timesteps != 0 && cache_host.n_timesteps != n_timesteps) {
-        LOG_ERROR( "flowGGUFModelRunner.init_from_host_caches: n_timesteps mismatch (cache=%d, got=%d)\n",
+        // [优化] n_timesteps 只影响 ODE 循环次数，不影响 cache 数据
+        // 允许用不同的 n_timesteps 加载同一个 cache
+        LOG_ERROR( "flowGGUFModelRunner.init_from_host_caches: n_timesteps override (cache=%d, using=%d)\n",
                      cache_host.n_timesteps, n_timesteps);
-        return false;
     }
     if (cache_host.conformer_cnn_ne.size() != 3 || cache_host.conformer_att_ne.size() != 4 ||
         cache_host.estimator_cnn_ne.size() != 4 || cache_host.estimator_att_ne.size() != 4) {

@@ -4654,9 +4654,24 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
                 print_with_timestamp("Token2Wav: CoreML model = %s\n", coreml_model_path.c_str());
             }
 
+            // [性能优化] T2W 在 CANN0 上独占运行，开启 ACL Graph
+            // T2W 有 500+ 个算子，op-by-op 模式下每个算子有 NPU dispatch 开销。
+            // ACL Graph 将整个图捕获为 1 次 graph launch，消除 per-op 调度开销。
+            // T2W 不与 TTS/LLM 共享设备（CANN0 vs CANN1），无 capture 冲突。
+            const char * saved_t2w_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
+            setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+
             init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                     encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
                     vocoder_gguf, device_token2mel, device_vocoder, 5, 1.0f, coreml_model_path);
+
+            // 恢复环境变量
+            if (saved_t2w_acl_graph) {
+                setenv("GGML_CANN_ACL_GRAPH", saved_t2w_acl_graph, 1);
+            } else {
+                unsetenv("GGML_CANN_ACL_GRAPH");
+            }
+
             if (!init_ok && use_prompt_bundle) {
                 print_with_timestamp("Token2Wav: prompt_cache failed, fallback to prompt_bundle from %s\n", prompt_bundle_dir.c_str());
                 init_ok = ctx_omni->token2wav_session->init_from_prompt_bundle(
