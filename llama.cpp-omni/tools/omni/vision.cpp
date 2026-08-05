@@ -1015,35 +1015,35 @@ private:
         ggml_build_forward_expand(gf, k_cur);
         ggml_build_forward_expand(gf, v_cur);
 
-        ggml_tensor * q = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
-        //cb(q, "q", il);
-
-        ggml_tensor * k = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
-        //cb(k, "k", il);
-
-        ggml_tensor * v = ggml_permute(ctx0, v_cur, 1, 2, 0, 3);
-        v = ggml_cont(ctx0, v);
-        //cb(k, "v", il);
-
         ggml_tensor * cur;
 
-        // TODO @ngxson : support flash attention
+        // Flash Attention: replaces manual KQ -> softmax -> KQV
+        // CANN FusedInferAttentionScoreV2 with preTokens=nextTokens=65535 (bidirectional)
+        // head_dim=72 is auto-padded to 80 (GGML_PAD(72, 16)) by the CANN backend
         {
-            const auto n_tokens = q->ne[1];
-            const auto n_head   = q->ne[2];
-            const auto n_batch  = q->ne[3];
-            // const auto n_kv     = k->ne[1]; // for flash attention
+            const auto n_tokens = q_cur->ne[2];
+            const auto n_head   = q_cur->ne[1];
+            const auto n_batch  = (ggml_n_dims(q_cur) == 4) ? q_cur->ne[3] : 1;
 
-            ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
-            // F32 may not needed for vision encoders?
-            // ggml_mul_mat_set_prec(kq, GGML_PREC_F32);
+            // VPM Qcur/Kcur/Vcur are [d_head, n_head, n_pos] or [d_head, n_head, n_pos, batch]
+            // ggml_flash_attn_ext expects [head_dim, n_tokens, n_head, batch]
+            ggml_tensor * q_fa = ggml_permute(ctx0, q_cur, 0, 2, 1, 3);
+            ggml_tensor * k_fa = ggml_permute(ctx0, k_cur, 0, 2, 1, 3);
+            ggml_tensor * v_fa = ggml_permute(ctx0, v_cur, 0, 2, 1, 3);
 
-            kq = ggml_soft_max_ext(ctx0, kq, kq_mask, kq_scale, 0.0f);
+            // ggml_flash_attn_ext requires k,v to be F16 on CANN
+            if (k_fa->type == GGML_TYPE_F32) {
+                k_fa = ggml_cast(ctx0, k_fa, GGML_TYPE_F16);
+            }
+            if (v_fa->type == GGML_TYPE_F32) {
+                v_fa = ggml_cast(ctx0, v_fa, GGML_TYPE_F16);
+            }
 
-            ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
-            cur = ggml_permute(ctx0, kqv, 0, 2, 1, 3);
+            cur = ggml_flash_attn_ext(ctx0, q_fa, k_fa, v_fa, kq_mask, kq_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
+
+            // Output is [head_dim, n_tokens, n_head, n_batch]
             if (n_batch > 1) {
-                cur = ggml_cont(ctx0, cur);
                 cur = ggml_reshape_3d(ctx0, cur, cur->ne[0]*n_head, n_tokens, n_batch);
             } else {
                 cur = ggml_cont_2d(ctx0, cur, cur->ne[0]*n_head, n_tokens);
