@@ -10314,17 +10314,29 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // decode 开始时的 cache 长度（prefill 已完成写入，这里取值才准确）
     int decode_start_cache_len = ctx_omni->n_past;
 
-    // ---- TURN_EOS 后强制 listen 2 帧，给用户说话机会 ----
-    if (ctx_omni->force_listen_after_turn_remaining > 0) {
-        ctx_omni->force_listen_after_turn_remaining--;
+    auto emit_forced_listen = [&]() {
+        if (ctx_omni->special_token_listen >= 0) {
+            std::vector<llama_token> listen = {ctx_omni->special_token_listen};
+            if (!eval_tokens(ctx_omni, params, listen, params->n_batch, &ctx_omni->n_past)) {
+                LOG_ERR("Duplex decode: failed to feed forced listen token\n");
+                return false;
+            }
+        }
+        if (ctx_omni->special_token_unit_end >= 0) {
+            std::vector<llama_token> unit_end = {ctx_omni->special_token_unit_end};
+            if (!eval_tokens(ctx_omni, params, unit_end, params->n_batch, &ctx_omni->n_past)) {
+                LOG_ERR("Duplex decode: failed to close forced listen unit\n");
+                return false;
+            }
+        }
+
         ctx_omni->slide_last_was_listen = true;
-        ctx_omni->ended_with_listen     = true;
+        ctx_omni->ended_with_listen = true;
         ctx_omni->current_turn_ended = true;
         if (ctx_omni->use_tts) {
             ctx_omni->speek_done = true;
         }
-        print_with_timestamp("Duplex decode: force_listen after turn_eos (%d remaining), emit __IS_LISTEN__\n",
-                             ctx_omni->force_listen_after_turn_remaining);
+
         {
             std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
             ctx_omni->text_queue.push_back("__IS_LISTEN__");
@@ -10332,28 +10344,39 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             ctx_omni->text_streaming = false;
             ctx_omni->text_cv.notify_all();
         }
+
+        if (ctx_omni->sliding_window_config.mode != "off") {
+            int response_len = ctx_omni->n_past - decode_start_cache_len;
+            if (response_len > 0) {
+                UnitEntry entry;
+                entry.unit_id = ctx_omni->next_unit_id++;
+                entry.length = response_len;
+                entry.type = "response";
+                entry.is_listen = true;
+                entry.turn_id = ctx_omni->current_turn_id;
+                ctx_omni->unit_history.push_back(entry);
+            }
+        }
+
+        ctx_omni->round_start_positions.push_back(ctx_omni->n_past);
+        ctx_omni->current_turn_id++;
         return true;
+    };
+
+    // ---- TURN_EOS 后强制 listen 2 帧，给用户说话机会 ----
+    if (ctx_omni->force_listen_after_turn_remaining > 0) {
+        ctx_omni->force_listen_after_turn_remaining--;
+        print_with_timestamp("Duplex decode: force_listen after turn_eos (%d remaining), emit __IS_LISTEN__\n",
+                             ctx_omni->force_listen_after_turn_remaining);
+        return emit_forced_listen();
     }
 
     // ---- force_listen：会话开局强制 LISTEN N 次 ----
     if (ctx_omni->force_listen_used < ctx_omni->force_listen_count) {
         ctx_omni->force_listen_used++;
-        ctx_omni->slide_last_was_listen = true;
-        ctx_omni->ended_with_listen     = true;
-        ctx_omni->current_turn_ended = true;  // [与 Python 对齐] force_listen 不改变 turn 结束状态
-        if (ctx_omni->use_tts) {
-            ctx_omni->speek_done = true;
-        }
         print_with_timestamp("Duplex decode: force_listen %d/%d, emit __IS_LISTEN__\n",
                              ctx_omni->force_listen_used, ctx_omni->force_listen_count);
-        {
-            std::lock_guard<std::mutex> tl(ctx_omni->text_mtx);
-            ctx_omni->text_queue.push_back("__IS_LISTEN__");
-            ctx_omni->text_done_flag = true;
-            ctx_omni->text_streaming = false;
-            ctx_omni->text_cv.notify_all();
-        }
-        return true;
+        return emit_forced_listen();
     }
 
     // ---- 采样主循环（对齐 Realtime API DuplexConfig） ----
@@ -10421,6 +10444,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         // 终止条件（对齐 Python: if last_id in chunk_terminator_token_ids: break）
         if (is_end_token(ctx_omni, feed_token)) {
+            std::vector<llama_token> terminator = {feed_token};
+            if (!eval_tokens(ctx_omni, params, terminator, params->n_batch, &ctx_omni->n_past)) {
+                LOG_ERR("Duplex decode: failed to feed chunk terminator\n");
+                return false;
+            }
             llm_finish = true;
 
             if (token_type == OmniTokenType::TURN_EOS

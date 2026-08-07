@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -26,6 +27,74 @@ static double elapsed_ms(std::chrono::steady_clock::time_point start,
                          std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()) {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
+
+struct DuplexSpeechGate {
+    struct Observation {
+        float rms = 0.0f;
+        float peak = 0.0f;
+        float threshold = 0.0f;
+        bool speech = false;
+    };
+
+    float min_rms = 0.006f;
+    int end_silence_chunks = 1;
+    bool waiting_for_user = true;
+    bool user_speech_seen = false;
+    int silence_chunks = 0;
+
+    Observation observe(const std::vector<float> & samples) {
+        Observation result;
+        result.threshold = min_rms;
+        if (samples.empty()) {
+            return result;
+        }
+
+        double sum_squares = 0.0;
+        for (float sample : samples) {
+            const float magnitude = std::abs(sample);
+            result.peak = std::max(result.peak, magnitude);
+            sum_squares += static_cast<double>(sample) * sample;
+        }
+        result.rms = static_cast<float>(std::sqrt(sum_squares / samples.size()));
+        result.speech = result.rms >= result.threshold;
+        return result;
+    }
+
+    bool allow_decode(const Observation & observation, bool model_turn_ended, bool hold_listen) {
+        if (hold_listen) {
+            waiting_for_user = true;
+            if (observation.speech) {
+                user_speech_seen = true;
+                silence_chunks = 0;
+            }
+            return false;
+        }
+        if (!model_turn_ended) {
+            waiting_for_user = false;
+            return true;
+        }
+
+        waiting_for_user = true;
+        if (observation.speech) {
+            user_speech_seen = true;
+            silence_chunks = 0;
+            return false;
+        }
+        if (!user_speech_seen) {
+            return false;
+        }
+
+        silence_chunks++;
+        if (silence_chunks < end_silence_chunks) {
+            return false;
+        }
+
+        waiting_for_user = false;
+        user_speech_seen = false;
+        silence_chunks = 0;
+        return true;
+    }
+};
 
 static bool utf8_cont(unsigned char c) {
     return (c & 0xC0) == 0x80;
@@ -224,6 +293,18 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->simplex_round_idx = 0;
     octx->wav_turn_base = 0;
     octx->round_start_positions.clear();
+    octx->unit_history.clear();
+    octx->next_unit_id = 0;
+    octx->pending_unit_id = -1;
+    octx->pending_unit_start_cache_len = 0;
+    octx->system_preserve_length = 0;
+    octx->position_offset = 0;
+    octx->sliding_event_count = 0;
+    octx->total_dropped_tokens = 0;
+    octx->total_dropped_units = 0;
+    octx->total_dropped_turns = 0;
+    octx->total_unit_fallbacks = 0;
+    octx->current_turn_id = 0;
     octx->force_listen_used = 0;
     octx->force_listen_after_turn_remaining = 0;
     
@@ -807,6 +888,24 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     // ================================================================
     std::string raw;
     int response_seq = 0;
+    DuplexSpeechGate speech_gate;
+    if (parsed_init.config.is_object()) {
+        if (parsed_init.config.contains("vad_rms_threshold")
+            && parsed_init.config.at("vad_rms_threshold").is_number()) {
+            speech_gate.min_rms = std::max(
+                0.0005f, parsed_init.config.at("vad_rms_threshold").get<float>());
+        }
+        if (parsed_init.config.contains("vad_end_silence_chunks")
+            && parsed_init.config.at("vad_end_silence_chunks").is_number_integer()) {
+            speech_gate.end_silence_chunks = std::max(
+                1, parsed_init.config.at("vad_end_silence_chunks").get<int>());
+        }
+    }
+    if (parsed_init.mode == "full_duplex") {
+        octx->force_listen_used = octx->force_listen_count;
+        LOG_INF("WS /backend: speech gate enabled, rms=%.4f silence_chunks=%d\n",
+                speech_gate.min_rms, speech_gate.end_silence_chunks);
+    }
 
     while (true) {
         read_result = ws.read(raw);
@@ -1146,6 +1245,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             int input_index = ++msg_counter;
             double prefill_ms = 0.0;
             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
+            const std::vector<float> input_pcm = b64_to_float32_pcm(parsed_input.audio_b64);
+            const DuplexSpeechGate::Observation speech = speech_gate.observe(input_pcm);
 
             // Write audio to temp WAV
             if (!parsed_input.audio_b64.empty()) {
@@ -1177,15 +1278,17 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             tmp_files.audio_path.clear();
             tmp_files.image_path.clear();
 
-            // force_listen: caller forces this step to LISTEN — skip decoding
-            // and immediately report a listen delta, then wait for next input.
-            if (parsed_input.force_listen) {
-                send_event(make_listen_delta(
-                    session_id, response_id,
-                    make_runtime_metrics(octx, prefill_ms, 0.0,
-                                         elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices)));
-                continue;
+            const bool model_turn_ended = octx->current_turn_ended;
+            const bool vad_allows_decode = speech_gate.allow_decode(
+                speech, model_turn_ended, parsed_input.force_listen);
+            if (model_turn_ended) {
+                LOG_INF("[VAD] rms=%.5f peak=%.5f threshold=%.5f speech=%d seen=%d allow_decode=%d\n",
+                        speech.rms, speech.peak, speech.threshold, (int)speech.speech,
+                        (int)speech_gate.user_speech_seen, (int)vad_allows_decode);
+            }
+
+            if (!vad_allows_decode) {
+                octx->force_listen_after_turn_remaining = 1;
             }
 
             // Decode: start background thread, poll text_queue on this thread
