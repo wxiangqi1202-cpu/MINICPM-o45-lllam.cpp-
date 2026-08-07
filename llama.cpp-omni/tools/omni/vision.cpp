@@ -22,6 +22,7 @@
 #include <map>
 #include <regex>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 #include <sstream>
@@ -213,6 +214,8 @@ struct vision_ctx {
     // 默认 false（关闭）—— 该优化只在大图/高清高刷等 slice 数较多时收益明显，
     // 并非通用场景，因此需要显式开启。
     bool batch_encode = false;
+
+    std::map<std::array<int, 3>, std::vector<float>> pos_embed_cache;
 
     // CoreML / ANE model path
     std::string coreml_model_path;
@@ -1708,63 +1711,73 @@ struct image_manipulation {
     // Bicubic resize function
     // part of image will be cropped if the aspect ratio is different
     static bool bicubic_resize(const vision_image_u8 & img, vision_image_u8 & dst, int target_width, int target_height) {
-        const int nx = img.nx;
-        const int ny = img.ny;
+        const int source_width = img.nx;
+        const int source_height = img.ny;
 
         dst.nx = target_width;
         dst.ny = target_height;
         dst.buf.resize(3 * target_width * target_height);
 
-        float Cc;
-        float C[5] = {};
-        float d0, d2, d3, a0, a1, a2, a3;
-        int i, j, k, jj;
-        int x, y;
-        float dx, dy;
-        float tx, ty;
+        const float scale_x = static_cast<float>(source_width) / static_cast<float>(target_width);
+        const float scale_y = static_cast<float>(source_height) / static_cast<float>(target_height);
+        const int worker_count = std::min(4, target_height);
+        std::vector<std::thread> workers;
+        workers.reserve(worker_count);
 
-        tx = (float)nx / (float)target_width;
-        ty = (float)ny / (float)target_height;
+        auto resize_rows = [&](int row_begin, int row_end) {
+            for (int row = row_begin; row < row_end; ++row) {
+                for (int col = 0; col < target_width; ++col) {
+                    const int source_x = static_cast<int>(scale_x * col);
+                    const int source_y = static_cast<int>(scale_y * row);
+                    const float delta_x = scale_x * col - source_x;
+                    const float delta_y = scale_y * row - source_y;
 
-        // Bicubic interpolation; adapted from ViT.cpp, inspired from :
-        //    -> https://github.com/yglukhov/bicubic-interpolation-image-processing/blob/master/libimage.c#L36
-        //    -> https://en.wikipedia.org/wiki/Bicubic_interpolation
+                    for (int channel = 0; channel < 3; ++channel) {
+                        float coefficients[5] = {};
+                        for (int sample = 0; sample <= 3; ++sample) {
+                            const int sample_y = clip(source_y - 1 + sample, 0, source_height - 1);
+                            const int center_x = clip(source_x, 0, source_width - 1);
+                            const float delta_0 = img.buf[(sample_y * source_width + clip(source_x - 1, 0, source_width - 1)) * 3 + channel]
+                                                - img.buf[(sample_y * source_width + center_x) * 3 + channel];
+                            const float delta_2 = img.buf[(sample_y * source_width + clip(source_x + 1, 0, source_width - 1)) * 3 + channel]
+                                                - img.buf[(sample_y * source_width + center_x) * 3 + channel];
+                            const float delta_3 = img.buf[(sample_y * source_width + clip(source_x + 2, 0, source_width - 1)) * 3 + channel]
+                                                - img.buf[(sample_y * source_width + center_x) * 3 + channel];
+                            const float coefficient_0 = img.buf[(sample_y * source_width + center_x) * 3 + channel];
+                            const float coefficient_1 = -1.0 / 3 * delta_0 + delta_2 - 1.0 / 6 * delta_3;
+                            const float coefficient_2 =  1.0 / 2 * delta_0 + 1.0 / 2 * delta_2;
+                            const float coefficient_3 = -1.0 / 6 * delta_0 - 1.0 / 2 * delta_2 + 1.0 / 6 * delta_3;
+                            coefficients[sample] = coefficient_0
+                                + coefficient_1 * delta_x
+                                + coefficient_2 * delta_x * delta_x
+                                + coefficient_3 * delta_x * delta_x * delta_x;
+                        }
 
-        for (i = 0; i < target_height; i++) {
-            for (j = 0; j < target_width; j++) {
-                x = (int)(tx * j);
-                y = (int)(ty * i);
-
-                dx = tx * j - x;
-                dy = ty * i - y;
-
-                for (k = 0; k < 3; k++) {
-                    for (jj = 0; jj <= 3; jj++) {
-                        d0 = img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x - 1, 0, nx - 1)) * 3 + k] - img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x, 0, nx - 1)) * 3 + k];
-                        d2 = img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x + 1, 0, nx - 1)) * 3 + k] - img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x, 0, nx - 1)) * 3 + k];
-                        d3 = img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x + 2, 0, nx - 1)) * 3 + k] - img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x, 0, nx - 1)) * 3 + k];
-                        a0 = img.buf[(clip(y - 1 + jj, 0, ny - 1) * nx + clip(x, 0, nx - 1)) * 3 + k];
-
-                        a1 = -1.0 / 3 * d0 + d2 - 1.0 / 6 * d3;
-                        a2 =  1.0 / 2 * d0 +      1.0 / 2 * d2;
-                        a3 = -1.0 / 6 * d0 -      1.0 / 2 * d2 + 1.0 / 6 * d3;
-
-                        C[jj] = a0 + a1 * dx + a2 * dx * dx + a3 * dx * dx * dx;
-
-                        d0 = C[0] - C[1];
-                        d2 = C[2] - C[1];
-                        d3 = C[3] - C[1];
-                        a0 = C[1];
-                        a1 = -1.0 / 3 * d0 + d2 - 1.0 / 6 * d3;
-                        a2 =  1.0 / 2 * d0 +      1.0 / 2 * d2;
-                        a3 = -1.0 / 6 * d0 -      1.0 / 2 * d2 + 1.0 / 6 * d3;
-                        Cc = a0 + a1 * dy + a2 * dy * dy + a3 * dy * dy * dy;
-
-                        const uint8_t Cc2 = std::min(std::max(std::round(Cc), 0.0f), 255.0f);
-                        dst.buf[(i * target_width + j) * 3 + k] = float(Cc2);
+                        const float delta_0 = coefficients[0] - coefficients[1];
+                        const float delta_2 = coefficients[2] - coefficients[1];
+                        const float delta_3 = coefficients[3] - coefficients[1];
+                        const float coefficient_0 = coefficients[1];
+                        const float coefficient_1 = -1.0 / 3 * delta_0 + delta_2 - 1.0 / 6 * delta_3;
+                        const float coefficient_2 =  1.0 / 2 * delta_0 + 1.0 / 2 * delta_2;
+                        const float coefficient_3 = -1.0 / 6 * delta_0 - 1.0 / 2 * delta_2 + 1.0 / 6 * delta_3;
+                        const float value = coefficient_0
+                            + coefficient_1 * delta_y
+                            + coefficient_2 * delta_y * delta_y
+                            + coefficient_3 * delta_y * delta_y * delta_y;
+                        dst.buf[(row * target_width + col) * 3 + channel] =
+                            static_cast<uint8_t>(std::min(std::max(std::round(value), 0.0f), 255.0f));
                     }
                 }
             }
+        };
+
+        for (int worker = 0; worker < worker_count; ++worker) {
+            const int row_begin = target_height * worker / worker_count;
+            const int row_end = target_height * (worker + 1) / worker_count;
+            workers.emplace_back(resize_rows, row_begin, row_end);
+        }
+        for (auto & worker : workers) {
+            worker.join();
         }
 
         return true;
@@ -2401,18 +2414,19 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
                 set_input_i32("positions", positions);
 
                 int embed_dim = vision_n_mmproj_embd(ctx);
-
-                auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
-
-                // pos_embed is [embed_dim, n_pos, 1] — same for all batch elements (broadcast)
-                std::vector<float> pos_embed(embed_dim * pos_w * pos_h);
-                for(int i = 0; i < pos_w * pos_h; ++i){
-                    for(int j = 0; j < embed_dim; ++j){
-                        pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                const std::array<int, 3> cache_key = {embed_dim, pos_w, pos_h};
+                auto cache_it = ctx->pos_embed_cache.find(cache_key);
+                if (cache_it == ctx->pos_embed_cache.end()) {
+                    auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
+                    std::vector<float> pos_embed(embed_dim * pos_w * pos_h);
+                    for (int i = 0; i < pos_w * pos_h; ++i) {
+                        for (int j = 0; j < embed_dim; ++j) {
+                            pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                        }
                     }
+                    cache_it = ctx->pos_embed_cache.emplace(cache_key, std::move(pos_embed)).first;
                 }
-
-                set_input_f32("pos_embed", pos_embed);
+                set_input_f32("pos_embed", cache_it->second);
             } break;
         case MiniCPM_o_4_6:
             {
