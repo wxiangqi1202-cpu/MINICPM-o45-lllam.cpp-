@@ -1284,6 +1284,41 @@ static bool eval_id_with_hidden(struct omni_context * ctx_omni, common_params* p
     return eval_tokens_with_hidden(ctx_omni, params, tokens, 1, n_past, hidden_states);
 }
 
+static bool eval_id_with_hidden_into(struct omni_context * ctx_omni, common_params * params,
+                                     llama_token id, int * n_past, float * hidden_state) {
+    kv_cache_slide_window(ctx_omni, params, 1);
+
+    llama_set_embeddings(ctx_omni->ctx_llama, true);
+    llama_batch batch = llama_batch_get_one(&id, 1);
+    llama_pos pos = *n_past;
+    batch.pos = &pos;
+
+    if (llama_decode(ctx_omni->ctx_llama, batch)) {
+        llama_set_embeddings(ctx_omni->ctx_llama, false);
+        LOG_ERR("%s : failed to eval token at n_past %d\n", __func__, *n_past);
+        return false;
+    }
+    *n_past += 1;
+
+    float * embedding = llama_get_embeddings(ctx_omni->ctx_llama);
+    if (embedding == nullptr) {
+        llama_set_embeddings(ctx_omni->ctx_llama, false);
+        LOG_ERR("%s : failed to get token embedding\n", __func__);
+        return false;
+    }
+
+    const llama_model * model = llama_get_model(ctx_omni->ctx_llama);
+    const int n_embd = llama_model_n_embd(model);
+    if (llama_model_n_embd_out(model) != n_embd) {
+        llama_set_embeddings(ctx_omni->ctx_llama, false);
+        LOG_ERR("%s : unexpected embedding output size\n", __func__);
+        return false;
+    }
+    memcpy(hidden_state, embedding, n_embd * sizeof(float));
+    llama_set_embeddings(ctx_omni->ctx_llama, false);
+    return true;
+}
+
 static bool eval_string(struct omni_context * ctx_omni, common_params* params, const char* str, int n_batch, int * n_past, bool add_bos, bool get_emb = false) {
     std::string              str2     = str;
     std::vector<llama_token> embd_inp = common_tokenize(ctx_omni->ctx_llama, str2, add_bos, true);
@@ -10391,6 +10426,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     std::string response;
     std::vector<llama_token> chunk_token_ids;
     std::vector<float>       chunk_hidden_states;
+    std::vector<float>       token_hidden_state(llm_n_embd);
 
     // [prof] per-token decode timing
     double prof_sample_total_ms = 0.0;
@@ -10415,6 +10451,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         const char * tmp = nullptr;
         float *      hidden_states = nullptr;
+        bool         has_hidden_state = false;
         llama_token  sampled_token = 0;
 
         auto _t_sample_begin = std::chrono::high_resolution_clock::now();
@@ -10474,9 +10511,21 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         // Feed token to KV cache
         if (token_type != OmniTokenType::TTS_EOS && token_type != OmniTokenType::EOS) {
+            const bool needs_hidden_state = token_type == OmniTokenType::NORMAL
+                && feed_token != ctx_omni->tts_bos_token_id
+                && is_valid_tts_token(feed_token)
+                && !local_is_end_of_turn;
             auto _t_eval_begin = std::chrono::high_resolution_clock::now();
-            eval_id_with_hidden(ctx_omni, params, feed_token, &ctx_omni->n_past, hidden_states);
+            const bool eval_ok = needs_hidden_state
+                ? eval_id_with_hidden_into(ctx_omni, params, feed_token, &ctx_omni->n_past,
+                                           token_hidden_state.data())
+                : eval_id(ctx_omni, params, feed_token, &ctx_omni->n_past);
             auto _t_eval_end = std::chrono::high_resolution_clock::now();
+            if (!eval_ok) {
+                LOG_ERR("Duplex decode: failed to feed token %d\n", feed_token);
+                return false;
+            }
+            has_hidden_state = needs_hidden_state;
             prof_sample_total_ms += std::chrono::duration<double, std::milli>(_t_sample_end - _t_sample_begin).count();
             prof_eval_total_ms   += std::chrono::duration<double, std::milli>(_t_eval_end - _t_eval_begin).count();
             prof_token_count++;
@@ -10500,10 +10549,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             }
 
             // Collect for TTS
-            if (hidden_states != nullptr && is_valid_tts_token(feed_token) && !local_is_end_of_turn) {
+            if (has_hidden_state) {
                 chunk_token_ids.push_back(feed_token);
                 chunk_hidden_states.insert(chunk_hidden_states.end(),
-                                           hidden_states, hidden_states + llm_n_embd);
+                                           token_hidden_state.begin(), token_hidden_state.end());
             }
             response += std::string(tmp);
         }
