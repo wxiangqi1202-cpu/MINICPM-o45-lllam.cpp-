@@ -2840,80 +2840,55 @@ static void apply_repetition_penalty_tts(
 
 // Nucleus sampling with min_tokens_to_keep (matching Python's TopPLogitsWarper and TopKLogitsWarper)
 static int nucleus_sampling_with_min_keep_tts(
-    const float* logits, 
-    int num_tokens, 
-    float top_p, 
-    int top_k, 
-    int min_tokens_to_keep,  // Python default: 3
+    const float* logits,
+    int num_tokens,
+    float top_p,
+    int top_k,
+    int min_tokens_to_keep,
     std::mt19937& rng
 ) {
-    // 1. Compute softmax probabilities
     float max_logit = logits[0];
     for (int i = 1; i < num_tokens; ++i) {
-        if (logits[i] > max_logit) max_logit = logits[i];
+        max_logit = std::max(max_logit, logits[i]);
     }
-    
-    std::vector<float> probs(num_tokens);
-    float sum = 0.0f;
+
+    std::vector<std::pair<float, int>> candidates;
+    candidates.reserve(num_tokens);
+    float total_weight = 0.0f;
     for (int i = 0; i < num_tokens; ++i) {
-        probs[i] = expf(logits[i] - max_logit);
-        sum += probs[i];
+        const float weight = expf(logits[i] - max_logit);
+        candidates.emplace_back(weight, i);
+        total_weight += weight;
     }
-    for (int i = 0; i < num_tokens; ++i) {
-        probs[i] /= sum;
-    }
-    
-    // 2. Sort by probability descending
-    std::vector<std::pair<float, int>> sorted_probs;
-    sorted_probs.reserve(num_tokens);
-    for (int i = 0; i < num_tokens; ++i) {
-        sorted_probs.push_back({probs[i], i});
-    }
-    std::sort(sorted_probs.begin(), sorted_probs.end(), 
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-    
-    // 3. Collect tokens within top_p and top_k, but keep at least min_tokens_to_keep
-    std::vector<float> filtered_probs;
-    std::vector<int> filtered_indices;
-    float cum_prob = 0.0f;
-    
-    for (const auto& p : sorted_probs) {
-        // Always keep min_tokens_to_keep tokens
-        if ((int)filtered_probs.size() < min_tokens_to_keep) {
-            cum_prob += p.first;
-            filtered_probs.push_back(p.first);
-            filtered_indices.push_back(p.second);
-        }
-        // After min_tokens_to_keep, apply top_p and top_k
-        else if (cum_prob < top_p && (int)filtered_probs.size() < top_k) {
-            cum_prob += p.first;
-            filtered_probs.push_back(p.first);
-            filtered_indices.push_back(p.second);
-        } else {
+
+    int keep_limit = top_k > 0 ? std::min(top_k, num_tokens) : num_tokens;
+    keep_limit = std::max(std::min(min_tokens_to_keep, num_tokens), keep_limit);
+    std::partial_sort(candidates.begin(), candidates.begin() + keep_limit, candidates.end(),
+                      [](const auto & lhs, const auto & rhs) { return lhs.first > rhs.first; });
+
+    int keep_count = 0;
+    float cumulative_probability = 0.0f;
+    float filtered_weight = 0.0f;
+    while (keep_count < keep_limit) {
+        if (keep_count >= min_tokens_to_keep && cumulative_probability >= top_p) {
             break;
         }
+        const float weight = candidates[keep_count].first;
+        filtered_weight += weight;
+        cumulative_probability += weight / total_weight;
+        keep_count++;
     }
-    
-    // 4. Renormalize filtered probs
-    float filtered_sum = 0.0f;
-    for (float p : filtered_probs) {
-        filtered_sum += p;
-    }
-    for (float& p : filtered_probs) {
-        p /= filtered_sum;
-    }
-    
-    // 5. Multinomial sampling
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float r = dist(rng);
-    float cum = 0.0f;
-    for (size_t i = 0; i < filtered_probs.size(); ++i) {
-        cum += filtered_probs[i];
-        if (r <= cum) {
-            return filtered_indices[i];
+
+    std::uniform_real_distribution<float> dist(0.0f, filtered_weight);
+    const float sample = dist(rng);
+    float cumulative_weight = 0.0f;
+    for (int i = 0; i < keep_count; ++i) {
+        cumulative_weight += candidates[i].first;
+        if (sample <= cumulative_weight) {
+            return candidates[i].second;
         }
     }
-    return filtered_indices.back();  // Fallback
+    return candidates[keep_count - 1].second;
 }
 
 // ==================== 单工版本的 sample_tts_token ====================

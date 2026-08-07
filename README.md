@@ -224,6 +224,7 @@ cd /workspace/MINICPM-llama/llama.cpp-omni
 
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
     -DGGML_CANN=ON \
+    -DUSE_ACL_GRAPH=ON \
     -DLLAMA_CURL=OFF \
     -DLLAMA_OPENSSL=OFF \
     -DCMAKE_EXE_LINKER_FLAGS="-Wl,--allow-shlib-undefined" \
