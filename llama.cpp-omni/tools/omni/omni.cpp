@@ -1348,12 +1348,12 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
             // 1. 调整 <|listen|> 的 logit（listen_prob_scale）
             // listen_prob_scale > 1.0 会增加 <|listen|> 的概率，让模型更倾向于先听
             if (ctx_omni->special_token_listen >= 0) {
-                // 使用 listen_prob_scale 调整 <|listen|> 的 logit
-                // 默认值 1.0 不改变，> 1.0 增加 listen 概率
-                // 这里我们使用加法而不是乘法，因为 logit 可能是负数
-                // 添加一个偏置值来增加 listen 的概率
-                // listen_prob_bias = log(listen_prob_scale) ≈ (listen_prob_scale - 1.0) for small values
-                float listen_bias = (ctx_omni->listen_prob_scale - 1.0f) * 2.0f;  // 放大效果
+                float listen_scale = ctx_omni->listen_prob_scale;
+                if (ctx_omni->next_decode_listen_prob_scale >= 0.0f) {
+                    listen_scale = ctx_omni->next_decode_listen_prob_scale;
+                    ctx_omni->next_decode_listen_prob_scale = -1.0f;
+                }
+                float listen_bias = (listen_scale - 1.0f) * 2.0f;
                 logits[ctx_omni->special_token_listen] += listen_bias;
             }
             

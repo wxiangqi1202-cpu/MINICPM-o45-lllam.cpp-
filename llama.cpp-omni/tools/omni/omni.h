@@ -305,6 +305,7 @@ struct omni_context {
     // listen_prob_scale: 调整 <|listen|> token 的采样概率
     // 1.0: Python 默认
     float listen_prob_scale = 1.0f;
+    float next_decode_listen_prob_scale = -1.0f;
 
     // 会话开局强制 LISTEN 的 chunk 数（与 Python duplex_config.force_listen_count 对齐）
     // 防止 browser 打开 MediaStreamTrack 时的瞬态噪声 + 强 system prompt 组合

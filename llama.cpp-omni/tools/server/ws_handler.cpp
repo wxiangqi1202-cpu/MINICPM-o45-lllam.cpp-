@@ -36,7 +36,8 @@ struct DuplexSpeechGate {
         bool speech = false;
     };
 
-    float min_rms = 0.006f;
+    float start_rms = 0.015f;
+    float continue_rms = 0.006f;
     int end_silence_chunks = 1;
     bool waiting_for_user = true;
     bool user_speech_seen = false;
@@ -44,7 +45,7 @@ struct DuplexSpeechGate {
 
     Observation observe(const std::vector<float> & samples) {
         Observation result;
-        result.threshold = min_rms;
+        result.threshold = user_speech_seen ? continue_rms : start_rms;
         if (samples.empty()) {
             return result;
         }
@@ -283,6 +284,8 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 
     octx->break_event.store(false);
     octx->current_turn_ended = true;  // [对齐 Python] 初始为 true（等待用户说话，不强制模型说）
+    octx->listen_prob_scale = 1.0f;
+    octx->next_decode_listen_prob_scale = -1.0f;
     octx->llm_generation_done = false;
     octx->need_speek = false;
     octx->speek_done = true;
@@ -889,22 +892,35 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::string raw;
     int response_seq = 0;
     DuplexSpeechGate speech_gate;
+    float reply_listen_prob_scale = 0.5f;
     if (parsed_init.config.is_object()) {
         if (parsed_init.config.contains("vad_rms_threshold")
             && parsed_init.config.at("vad_rms_threshold").is_number()) {
-            speech_gate.min_rms = std::max(
+            speech_gate.start_rms = std::max(
                 0.0005f, parsed_init.config.at("vad_rms_threshold").get<float>());
+        }
+        if (parsed_init.config.contains("vad_continue_rms_threshold")
+            && parsed_init.config.at("vad_continue_rms_threshold").is_number()) {
+            speech_gate.continue_rms = std::max(
+                0.0005f, parsed_init.config.at("vad_continue_rms_threshold").get<float>());
         }
         if (parsed_init.config.contains("vad_end_silence_chunks")
             && parsed_init.config.at("vad_end_silence_chunks").is_number_integer()) {
             speech_gate.end_silence_chunks = std::max(
                 1, parsed_init.config.at("vad_end_silence_chunks").get<int>());
         }
+        if (parsed_init.config.contains("reply_listen_prob_scale")
+            && parsed_init.config.at("reply_listen_prob_scale").is_number()) {
+            reply_listen_prob_scale = std::clamp(
+                parsed_init.config.at("reply_listen_prob_scale").get<float>(), 0.0f, 1.0f);
+        }
     }
+    speech_gate.continue_rms = std::min(speech_gate.continue_rms, speech_gate.start_rms);
     if (parsed_init.mode == "full_duplex") {
         octx->force_listen_used = octx->force_listen_count;
-        LOG_INF("WS /backend: speech gate enabled, rms=%.4f silence_chunks=%d\n",
-                speech_gate.min_rms, speech_gate.end_silence_chunks);
+        LOG_INF("WS /backend: speech gate enabled, start_rms=%.4f continue_rms=%.4f silence_chunks=%d reply_listen_scale=%.2f\n",
+                speech_gate.start_rms, speech_gate.continue_rms,
+                speech_gate.end_silence_chunks, reply_listen_prob_scale);
     }
 
     while (true) {
@@ -1241,12 +1257,32 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 return;
             }
 
-            TempMediaFiles tmp_files;
             int input_index = ++msg_counter;
             double prefill_ms = 0.0;
             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
             const std::vector<float> input_pcm = b64_to_float32_pcm(parsed_input.audio_b64);
             const DuplexSpeechGate::Observation speech = speech_gate.observe(input_pcm);
+            const bool model_turn_ended = octx->current_turn_ended;
+            octx->next_decode_listen_prob_scale = -1.0f;
+            const bool vad_allows_decode = speech_gate.allow_decode(
+                speech, model_turn_ended, parsed_input.force_listen);
+
+            if (model_turn_ended) {
+                LOG_INF("[VAD] rms=%.5f peak=%.5f threshold=%.5f speech=%d seen=%d allow_decode=%d\n",
+                        speech.rms, speech.peak, speech.threshold, (int)speech.speech,
+                        (int)speech_gate.user_speech_seen, (int)vad_allows_decode);
+            }
+
+            if (model_turn_ended && !speech.speech && !vad_allows_decode) {
+                send_event(make_listen_delta(
+                    session_id, response_id,
+                    make_runtime_metrics(octx, 0.0, 0.0,
+                                         elapsed_ms(t_request_start), 0,
+                                         turn_vision_slices)));
+                continue;
+            }
+
+            TempMediaFiles tmp_files;
 
             // Write audio to temp WAV
             if (!parsed_input.audio_b64.empty()) {
@@ -1278,15 +1314,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             tmp_files.audio_path.clear();
             tmp_files.image_path.clear();
 
-            const bool model_turn_ended = octx->current_turn_ended;
-            const bool vad_allows_decode = speech_gate.allow_decode(
-                speech, model_turn_ended, parsed_input.force_listen);
-            if (model_turn_ended) {
-                LOG_INF("[VAD] rms=%.5f peak=%.5f threshold=%.5f speech=%d seen=%d allow_decode=%d\n",
-                        speech.rms, speech.peak, speech.threshold, (int)speech.speech,
-                        (int)speech_gate.user_speech_seen, (int)vad_allows_decode);
+            if (model_turn_ended && vad_allows_decode) {
+                octx->next_decode_listen_prob_scale = reply_listen_prob_scale;
             }
-
             if (!vad_allows_decode) {
                 octx->force_listen_after_turn_remaining = 1;
             }
