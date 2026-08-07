@@ -695,10 +695,11 @@ struct audition_graph {
             cur = ggml_cpy(ctx0,
                 ggml_permute(ctx0, cur, 1, 0, 2, 3),  // [embd, tokens] -> [tokens, embd]
                 ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[1], cur->ne[0]));
-            cur = ggml_pool_1d(ctx0, cur, GGML_OP_POOL_AVG, 5, 5, 0);  // pool on ne[0] (tokens)
+            cur = ggml_reshape_3d(ctx0, cur, 5, cur->ne[0] / 5, cur->ne[1]);
+            cur = ggml_scale(ctx0, ggml_sum_rows(ctx0, cur), 0.2f);
             cur = ggml_cpy(ctx0,
-                ggml_permute(ctx0, cur, 1, 0, 2, 3),  // [tokens, embd] -> [embd, tokens]
-                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[1], cur->ne[0]));
+                ggml_permute(ctx0, cur, 2, 1, 0, 3),  // [1, pooled_tokens, embd] -> [embd, pooled_tokens]
+                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, cur->ne[2], cur->ne[1]));
         }
         
         ggml_build_forward_expand(gf, cur);
