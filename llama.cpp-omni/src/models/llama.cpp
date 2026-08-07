@@ -92,11 +92,14 @@ void llama_model_llama::load_arch_tensors(llama_model_loader &) {
 }
 
 std::unique_ptr<llm_graph_context> llama_model_llama::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph<false>>(*this, params);
+    if (no_logits) {
+        return std::make_unique<graph<false, false>>(*this, params);
+    }
+    return std::make_unique<graph<false, true>>(*this, params);
 }
 
-template <bool embed>
-llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+template <bool embed, bool logits>
+llama_model_llama::graph<embed, logits>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
 
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
@@ -233,7 +236,7 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if constexpr (!embed) {
+    if constexpr (logits) {
         // lm_head
         cur = build_lora_mm(model.output, cur, model.output_s);
 
@@ -244,5 +247,6 @@ llama_model_llama::graph<embed>::graph(const llama_model & model, const llm_grap
     ggml_build_forward_expand(gf, cur);
 }
 
-template struct llama_model_llama::graph<false>;
-template struct llama_model_llama::graph<true>;
+template struct llama_model_llama::graph<false, true>;
+template struct llama_model_llama::graph<true,  true>;
+template struct llama_model_llama::graph<false, false>;

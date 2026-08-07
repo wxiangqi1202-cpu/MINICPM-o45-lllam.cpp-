@@ -4349,8 +4349,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         
         // [CANN优化] TTS 模型不需要 logits 输出 (vocab=158626, 每次D2H 634KB 浪费)
         // 手动用 head_code 计算 audio logits, 不需要 llama 的 logits
-        tts_ctx_params.embeddings = true;  // 只输出 embeddings
-        // 注意: has_logits 仍为 true, 但通过设置 batch.logits=NULL 可以跳过 logits D2H
+        tts_ctx_params.embeddings = true;
+        llama_model_set_no_logits(tts_model, true);
         llama_context * ctx_tts_llama = llama_new_context_with_model(tts_model, tts_ctx_params);
 
         // 恢复 ACL Graph 设置（TTS context 已用 on 创建，LLM 保持 off）

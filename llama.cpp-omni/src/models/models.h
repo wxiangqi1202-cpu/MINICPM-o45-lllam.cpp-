@@ -139,7 +139,7 @@ struct llama_model_llama : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
 
-    template <bool embed>
+    template <bool embed, bool logits = true>
     struct graph : public llm_graph_context {
         graph(const llama_model & model, const llm_graph_params & params);
     };
@@ -167,7 +167,7 @@ struct llama_model_llama_embed : public llama_model_llama {
     // reuse load_arch_hparams and load_arch_tensors from llama_model_llama
 
     template <bool embed>
-    using graph = llama_model_llama::graph<embed>;
+    using graph = llama_model_llama::graph<embed, !embed>;
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };

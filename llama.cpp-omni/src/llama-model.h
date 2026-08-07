@@ -519,6 +519,7 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";
+    bool no_logits = false;
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
