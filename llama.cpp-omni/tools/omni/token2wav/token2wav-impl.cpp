@@ -5202,6 +5202,30 @@ ggml_tensor * hg2_gguf_model_loader::hg_gguf_model_loader_get_tensor(const std::
 namespace omni {
 namespace vocoder {
 namespace hifigan2 {
+static ggml_tensor * hg_conv1d_direct_f32(ggml_context * ctx,
+                                          ggml_tensor *  x_tcb,
+                                          ggml_tensor *  w_kic_oc,
+                                          ggml_tensor *  b_oc,
+                                          int            stride,
+                                          int            padding,
+                                          int            dilation) {
+    const int64_t T = x_tcb->ne[0];
+    const int64_t Cin = x_tcb->ne[1];
+    const int64_t B = x_tcb->ne[2];
+    const int64_t K = w_kic_oc->ne[0];
+    const int64_t Cout = w_kic_oc->ne[2];
+
+    ggml_tensor * input_w1cn = ggml_reshape_4d(ctx, x_tcb, T, 1, Cin, B);
+    ggml_tensor * weight_k1io = ggml_reshape_4d(ctx, w_kic_oc, K, 1, Cin, Cout);
+    ggml_tensor * output_w1cn = ggml_conv_2d_direct(
+        ctx, weight_k1io, input_w1cn, stride, 1, padding, 0, dilation, 1);
+    ggml_tensor * output_tcb = ggml_reshape_3d(
+        ctx, output_w1cn, output_w1cn->ne[0], Cout, B);
+    ggml_tensor * bias_1c1 = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
+    ggml_tensor * bias_tcb = ggml_repeat(ctx, bias_1c1, output_tcb);
+    return ggml_add(ctx, output_tcb, bias_tcb);
+}
+
 static ggml_tensor * hg_hift_conv1d_f32(ggml_context * ctx,
                                         ggml_tensor *  x_tcb,
                                         ggml_tensor *  w_kic_oc,
@@ -5216,11 +5240,7 @@ static ggml_tensor * hg_hift_conv1d_f32(ggml_context * ctx,
         LOG_ERROR( "hg2_hift_conv1d_f32: expected F32 tensors\n");
         return nullptr;
     }
-    const int64_t T   = x_tcb->ne[0];
     const int64_t Cin = x_tcb->ne[1];
-    const int64_t B   = x_tcb->ne[2];
-    (void) T;
-    const int64_t K    = w_kic_oc->ne[0];
     const int64_t Cinw = w_kic_oc->ne[1];
     const int64_t Cout = w_kic_oc->ne[2];
     if (Cinw != Cin) {
@@ -5233,19 +5253,7 @@ static ggml_tensor * hg_hift_conv1d_f32(ggml_context * ctx,
                      (long long) b_oc->ne[0]);
         return nullptr;
     }
-    ggml_tensor * im2col = ggml_im2col(ctx, w_kic_oc, x_tcb, stride, 0, padding, 0, dilation, 0, false, GGML_TYPE_F32);
-    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
-    im2col_2d               = ggml_cont(ctx, im2col_2d);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, w_kic_oc, K * Cin, Cout);
-    w_2d               = ggml_cont(ctx, w_2d);
-    ggml_tensor * mm    = ggml_mul_mat(ctx, im2col_2d, w_2d);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, im2col->ne[1], Cout, B);
-    y_tcb               = ggml_cont(ctx, y_tcb);
-    ggml_tensor * b_1c1 = ggml_reshape_3d(ctx, b_oc, 1, Cout, 1);
-    b_1c1               = ggml_cont(ctx, b_1c1);
-    ggml_tensor * b_tcb = ggml_repeat(ctx, b_1c1, y_tcb);
-    ggml_tensor * y     = ggml_add(ctx, y_tcb, b_tcb);
-    return y;
+    return hg_conv1d_direct_f32(ctx, x_tcb, w_kic_oc, b_oc, stride, padding, dilation);
 }
 static ggml_tensor * hg_hift_deconv1d_pad_f32_b1(ggml_context * ctx,
                                                             ggml_tensor *  x_tcb_b1,
@@ -5948,10 +5956,8 @@ static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                      
         LOG_ERROR( "hg2_resblock_conv1d_f32: expected F32 tensors\n");
         return nullptr;
     }
-    const int64_t T   = x_tcb->ne[0];
     const int64_t Cin = x_tcb->ne[1];
-    const int64_t B   = x_tcb->ne[2];
-    const int64_t K    = c.weight_kic_oc->ne[0];
+    const int64_t K = c.weight_kic_oc->ne[0];
     const int64_t Cinw = c.weight_kic_oc->ne[1];
     const int64_t Cout = c.weight_kic_oc->ne[2];
     if (Cinw != Cin) {
@@ -5969,20 +5975,7 @@ static ggml_tensor * hg_resblock_conv1d_f32(ggml_context *                      
                      c.kernel_size, (long long) K);
         return nullptr;
     }
-    ggml_tensor * im2col =
-        ggml_im2col(ctx, c.weight_kic_oc, x_tcb, 1, 0, c.padding, 0, c.dilation, 0, false, GGML_TYPE_F32);
-    ggml_tensor * im2col_2d = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
-    im2col_2d               = ggml_cont(ctx, im2col_2d);
-    ggml_tensor * w_2d = ggml_reshape_2d(ctx, c.weight_kic_oc, K * Cin, Cout);
-    w_2d               = ggml_cont(ctx, w_2d);
-    ggml_tensor * mm    = ggml_mul_mat(ctx, im2col_2d, w_2d);
-    ggml_tensor * y_tcb = ggml_reshape_3d(ctx, mm, T, Cout, B);
-    y_tcb               = ggml_cont(ctx, y_tcb);
-    ggml_tensor * b_1c1 = ggml_reshape_3d(ctx, c.bias_oc, 1, Cout, 1);
-    b_1c1               = ggml_cont(ctx, b_1c1);
-    ggml_tensor * b_tcb = ggml_repeat(ctx, b_1c1, y_tcb);
-    ggml_tensor * y     = ggml_add(ctx, y_tcb, b_tcb);
-    return y;
+    return hg_conv1d_direct_f32(ctx, x_tcb, c.weight_kic_oc, c.bias_oc, 1, c.padding, c.dilation);
 }
 // 构建残差块计算
 ggml_tensor * hg2_resblock::hg_resblock_build_graph(ggml_context * ctx, ggml_tensor * x_tcb) const {

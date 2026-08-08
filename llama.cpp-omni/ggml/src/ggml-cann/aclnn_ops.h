@@ -780,6 +780,7 @@ void bcast_shape(ggml_tensor *    src0,
  * @param dst The destination tensor where the transposed convolution result
  * will be stored. dst->op is `GGML_OP_CONV_TRANSPOSE_1D`.
  */
+void ggml_cann_conv_2d(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 void ggml_cann_conv_transpose_1d(ggml_backend_cann_context & ctx, ggml_tensor * dst);
 
 /**

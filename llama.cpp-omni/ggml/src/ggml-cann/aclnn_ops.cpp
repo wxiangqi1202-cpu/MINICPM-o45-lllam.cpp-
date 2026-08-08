@@ -3313,6 +3313,35 @@ void ggml_cann_argmax(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     GGML_CANN_CALL_ACLNN_OP(ctx, ArgMax, acl_src.get(), 3, false, acl_dst.get());
 }
 
+void ggml_cann_conv_2d(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * weight = dst->src[0];
+    ggml_tensor * input  = dst->src[1];
+
+    const int32_t * params = reinterpret_cast<const int32_t *>(dst->op_params);
+    const int64_t stride_data[] = { params[1], params[0] };
+    const int64_t padding_data[] = { params[3], params[2] };
+    const int64_t dilation_data[] = { params[5], params[4] };
+    const int64_t output_padding_data[] = { 0, 0 };
+
+    acl_tensor_ptr acl_input  = ggml_cann_create_tensor(input, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+    acl_tensor_ptr acl_weight = ggml_cann_create_tensor(weight, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+    acl_tensor_ptr acl_dst    = ggml_cann_create_tensor(dst, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+
+    acl_int_array_ptr stride = ggml_cann_create_int_array(stride_data, 2);
+    acl_int_array_ptr padding = ggml_cann_create_int_array(padding_data, 2);
+    acl_int_array_ptr dilation = ggml_cann_create_int_array(dilation_data, 2);
+    acl_int_array_ptr output_padding = ggml_cann_create_int_array(output_padding_data, 2);
+
+    int8_t cube_math_type = 0;
+#ifdef ASCEND_310P
+    cube_math_type = 1;
+#endif
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, Convolution, acl_input.get(), acl_weight.get(), nullptr,
+                            stride.get(), padding.get(), dilation.get(), false,
+                            output_padding.get(), 1, acl_dst.get(), cube_math_type);
+}
+
 void ggml_cann_conv_transpose_1d(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
