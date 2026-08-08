@@ -325,13 +325,13 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     if (octx->ctx_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/false);
+            llama_memory_clear(mem, /*data=*/true);
         }
     }
     if (octx->ctx_tts_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_tts_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/false);
+            llama_memory_clear(mem, /*data=*/true);
         }
     }
     if (octx->ctx_audio) {
@@ -892,7 +892,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     std::string raw;
     int response_seq = 0;
     DuplexSpeechGate speech_gate;
-    float reply_listen_prob_scale = 0.5f;
+    float reply_listen_prob_scale = 0.0f;
     if (parsed_init.config.is_object()) {
         if (parsed_init.config.contains("vad_rms_threshold")
             && parsed_init.config.at("vad_rms_threshold").is_number()) {
@@ -1340,6 +1340,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // Collect full text for response.done
             std::string full_text;
             std::string utf8_pending;
+            bool pending_listen = false;
 
             // Poll text_queue
             while (true) {
@@ -1366,14 +1367,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
 
                 if (!frag.empty()) {
                     if (frag == "__IS_LISTEN__") {
-                        // Model switched to listen
-                        send_event(make_listen_delta(
-                            session_id, response_id,
-                            make_runtime_metrics(octx, prefill_ms,
-                                                 elapsed_ms(t_generate_start),
-                                                 elapsed_ms(t_request_start), 0,
-                                                 turn_vision_slices)));
-                        break; // Done for this input
+                        pending_listen = true;
+                        break;
                     } else if (frag == "__END_OF_TURN__") {
                         // Turn ended — will be handled by response.done
                     } else {
@@ -1424,7 +1419,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // For consecutive SPEAK frames, skip drain entirely — the client's
             // audio queue handles continuous playback, and skipping drain
             // eliminates the inter-chunk gap that causes stuttering.
-            if (octx->use_tts && !full_text.empty()) {
+            if (octx->use_tts && (!full_text.empty() || pending_listen)) {
                 const auto t_drain_start = std::chrono::steady_clock::now();
                 if (!omni_duplex_drain_tts_audio(octx, /*max_wait_ms*/15000, /*idle_ms*/50)) {
                     LOG_WRN("WS /backend: timed out waiting for TTS audio drain (full-duplex) for session %s\n",
@@ -1434,6 +1429,14 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         prefill_ms, generate_ms,
                         elapsed_ms(t_drain_start),
                         elapsed_ms(t_request_start), full_text.size());
+            }
+
+            if (pending_listen) {
+                send_event(make_listen_delta(
+                    session_id, response_id,
+                    make_runtime_metrics(octx, prefill_ms, generate_ms,
+                                         elapsed_ms(t_request_start), 0,
+                                         turn_vision_slices)));
             }
 
             bool emitted_audio = false;

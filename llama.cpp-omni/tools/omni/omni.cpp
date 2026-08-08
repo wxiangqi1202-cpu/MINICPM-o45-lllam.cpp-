@@ -1388,8 +1388,12 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
                     listen_scale = ctx_omni->next_decode_listen_prob_scale;
                     ctx_omni->next_decode_listen_prob_scale = -1.0f;
                 }
-                float listen_bias = (listen_scale - 1.0f) * 2.0f;
-                logits[ctx_omni->special_token_listen] += listen_bias;
+                if (listen_scale <= 0.0f) {
+                    logits[ctx_omni->special_token_listen] = -INFINITY;
+                } else {
+                    float listen_bias = (listen_scale - 1.0f) * 2.0f;
+                    logits[ctx_omni->special_token_listen] += listen_bias;
+                }
             }
             
             // 2. 🔧 [与 Python 对齐] 禁止采样 <|tts_pad|> token
@@ -1434,6 +1438,15 @@ static const char * sample_with_hidden_and_token(struct common_sampler * smpl, s
         }
     }
     
+    if (ctx_omni->duplex_mode && logits != nullptr && !std::isfinite(logits[14])
+        && ctx_omni->special_token_listen >= 0) {
+        LOG_ERR("Duplex decode: non-finite logits detected at n_past=%d, forcing listen\n", *n_past);
+        ctx_omni->current_turn_ended = true;
+        token_id = ctx_omni->special_token_listen;
+        static std::string listen_str = "<|listen|>";
+        return listen_str.c_str();
+    }
+
     const llama_token id = common_sampler_sample(smpl, ctx_omni->ctx_llama, -1);
     token_id = id;  // 保存token ID
 
@@ -4343,9 +4356,8 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
         }
 
         llama_context_params tts_ctx_params = common_context_params_to_llama(*params);
-        // TTS 实际只用 ~200 token（condition + audio tokens），大幅减小 n_ctx 可减少
-        // KV cache 内存分配和 attention 计算量，显著提升 TTS per-token 速度
         tts_ctx_params.n_ctx = 4096;
+        tts_ctx_params.n_seq_max = 1;
         
         // [CANN优化] TTS 模型不需要 logits 输出 (vocab=158626, 每次D2H 634KB 浪费)
         // 手动用 head_code 计算 audio logits, 不需要 llama 的 logits
@@ -10372,6 +10384,22 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
         ctx_omni->current_turn_id++;
         return true;
     };
+
+    if (!ctx_omni->current_turn_ended) {
+        int response_units = 0;
+        for (auto it = ctx_omni->unit_history.rbegin(); it != ctx_omni->unit_history.rend(); ++it) {
+            if (it->turn_id != ctx_omni->current_turn_id) {
+                break;
+            }
+            if (it->type == "response" && !it->is_listen) {
+                response_units++;
+            }
+        }
+        if (response_units >= 8) {
+            print_with_timestamp("Duplex decode: response unit limit reached (%d), forcing listen\n", response_units);
+            return emit_forced_listen();
+        }
+    }
 
     // ---- TURN_EOS 后强制 listen 2 帧，给用户说话机会 ----
     if (ctx_omni->force_listen_after_turn_remaining > 0) {

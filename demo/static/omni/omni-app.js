@@ -1594,8 +1594,9 @@ async function startSession() {
     };
 
     // Build prepare payload
+    const requestedLengthPenalty = parseFloat(document.getElementById('omniLengthPenalty').value) || 1.0;
     const preparePayload = {
-        config: { length_penalty: parseFloat(document.getElementById('omniLengthPenalty').value) || 1.0 },
+        config: { length_penalty: Math.min(requestedLengthPenalty, 1.1) },
         max_slice_nums: getEffectiveMaxSliceNums(),
         use_tts: document.getElementById('ttsEnabled').checked,
     };
