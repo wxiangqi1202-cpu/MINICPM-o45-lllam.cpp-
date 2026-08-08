@@ -1600,9 +1600,8 @@ async function startSession() {
         use_tts: document.getElementById('ttsEnabled').checked,
     };
     const refBase64 = refAudio.getBase64();
-    if (refBase64) preparePayload.ref_audio_base64 = refBase64;
-    const ttsRef = omniTtsRef.getBase64();
-    if (ttsRef && ttsRef !== refBase64) preparePayload.tts_ref_audio_base64 = ttsRef;
+    const ttsRef = omniTtsRef.getBase64() || refBase64;
+    if (ttsRef) preparePayload.tts_ref_audio_base64 = ttsRef;
 
     try {
         // Wire AI audio recording hook
