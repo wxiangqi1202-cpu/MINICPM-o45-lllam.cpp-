@@ -275,9 +275,9 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     // CANN Flash Attention 使用 F16 内部计算，n_past > ~770 时 softmax 精度不足
     // 导致模型输出退化为 ///。滑窗在退化阈值前裁剪 KV cache。
     if (duplex_mode) {
-        octx->sliding_window_config.mode = "basic";
+        octx->sliding_window_config.mode = "turn";
         octx->sliding_window_config.high_water_tokens = 700;
-        octx->sliding_window_config.low_water_tokens = 300;
+        octx->sliding_window_config.low_water_tokens = 450;
     } else {
         octx->sliding_window_config.mode = "off";
     }
@@ -679,9 +679,9 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
 
     // [对齐 Python] 全双工模式启用滑动窗口
     if (duplex_mode) {
-        octx->sliding_window_config.mode = "basic";
+        octx->sliding_window_config.mode = "turn";
         octx->sliding_window_config.high_water_tokens = 700;
-        octx->sliding_window_config.low_water_tokens = 300;
+        octx->sliding_window_config.low_water_tokens = 450;
     }
 
     // Voice clone / system prompt
