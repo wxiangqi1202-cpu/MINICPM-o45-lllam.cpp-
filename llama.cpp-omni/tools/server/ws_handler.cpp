@@ -16,6 +16,7 @@
 #include "protocol.h"
 #include "omni.h"
 #include "common.h"
+#include "sampling.h"
 #include "llama.h"
 #include "log.h"
 #include "audition.h"
@@ -38,10 +39,14 @@ struct DuplexSpeechGate {
 
     float start_rms = 0.015f;
     float continue_rms = 0.006f;
+    float barge_in_rms = 0.030f;
+    float barge_in_sustain_rms = 0.015f;
     int end_silence_chunks = 1;
+    int barge_in_required_chunks = 2;
     bool waiting_for_user = true;
     bool user_speech_seen = false;
     int silence_chunks = 0;
+    int barge_in_chunks = 0;
 
     Observation observe(const std::vector<float> & samples) {
         Observation result;
@@ -59,6 +64,27 @@ struct DuplexSpeechGate {
         result.rms = static_cast<float>(std::sqrt(sum_squares / samples.size()));
         result.speech = result.rms >= result.threshold;
         return result;
+    }
+
+    bool should_interrupt(const Observation & observation, bool model_turn_ended) {
+        if (model_turn_ended) {
+            barge_in_chunks = 0;
+            return false;
+        }
+        if (observation.rms >= barge_in_rms) {
+            barge_in_chunks = 0;
+            return true;
+        }
+        if (observation.rms >= barge_in_sustain_rms) {
+            barge_in_chunks++;
+            if (barge_in_chunks >= barge_in_required_chunks) {
+                barge_in_chunks = 0;
+                return true;
+            }
+        } else {
+            barge_in_chunks = 0;
+        }
+        return false;
     }
 
     bool allow_decode(const Observation & observation, bool model_turn_ended, bool hold_listen) {
@@ -310,6 +336,8 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->current_turn_id = 0;
     octx->force_listen_used = 0;
     octx->force_listen_after_turn_remaining = 0;
+    octx->duplex_turn_response_units = 0;
+    octx->duplex_turn_text_tokens = 0;
     
 
     octx->tts_all_generated_tokens.clear();
@@ -349,9 +377,21 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 // Apply the optional opaque init.config (sampling/decoding knobs, §6) onto the
 // context and params. Unknown/missing keys are left at model defaults.
 static void apply_session_config(common_params & params, omni_context * octx, const ParsedSessionInit & init) {
+    params.sampling.seed = LLAMA_DEFAULT_SEED;
+    params.sampling.temp = 0.7f;
+    params.sampling.top_k = 20;
+    params.sampling.top_p = 0.8f;
+    params.sampling.penalty_repeat = 1.05f;
+    params.sampling.penalty_last_n = 512;
+    octx->length_penalty = 1.1f;
     if (!init.config.is_object()) {
+        if (octx->ctx_sampler && octx->ctx_llama) {
+            common_sampler_free(octx->ctx_sampler);
+            octx->ctx_sampler = common_sampler_init(llama_get_model(octx->ctx_llama), params.sampling);
+        }
         return;
     }
+    bool sampling_changed = true;
     if (init.config.contains("length_penalty") && init.config.at("length_penalty").is_number()) {
         octx->length_penalty = init.config.at("length_penalty").get<float>();
     }
@@ -361,23 +401,47 @@ static void apply_session_config(common_params & params, omni_context * octx, co
     if (init.config.contains("force_listen_count") && init.config.at("force_listen_count").is_number_integer()) {
         octx->force_listen_count = init.config.at("force_listen_count").get<int>();
         octx->force_listen_used = 0;
-    octx->force_listen_after_turn_remaining = 0;
-    
+        octx->force_listen_after_turn_remaining = 0;
     }
     if (init.config.contains("max_new_speak_tokens_per_chunk") && init.config.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
         octx->max_new_speak_tokens_per_chunk = init.config.at("max_new_speak_tokens_per_chunk").get<int>();
+    }
+    if (init.config.contains("safety_max_response_units") && init.config.at("safety_max_response_units").is_number_integer()) {
+        octx->duplex_safety_max_response_units = std::max(1, init.config.at("safety_max_response_units").get<int>());
+    }
+    if (init.config.contains("safety_max_text_tokens") && init.config.at("safety_max_text_tokens").is_number_integer()) {
+        octx->duplex_safety_max_text_tokens = std::max(1, init.config.at("safety_max_text_tokens").get<int>());
     }
     if (init.config.contains("tts_temperature") && init.config.at("tts_temperature").is_number()) {
         octx->tts_temperature = init.config.at("tts_temperature").get<float>();
     }
     if (init.config.contains("temperature") && init.config.at("temperature").is_number()) {
         params.sampling.temp = init.config.at("temperature").get<float>();
+        sampling_changed = true;
     }
     if (init.config.contains("top_p") && init.config.at("top_p").is_number()) {
         params.sampling.top_p = init.config.at("top_p").get<float>();
+        sampling_changed = true;
     }
     if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
         params.sampling.top_k = init.config.at("top_k").get<int>();
+        sampling_changed = true;
+    }
+    if (init.config.contains("seed") && init.config.at("seed").is_number_unsigned()) {
+        params.sampling.seed = init.config.at("seed").get<uint32_t>();
+        sampling_changed = true;
+    }
+    if (init.config.contains("penalty_repeat") && init.config.at("penalty_repeat").is_number()) {
+        params.sampling.penalty_repeat = init.config.at("penalty_repeat").get<float>();
+        sampling_changed = true;
+    }
+    if (init.config.contains("penalty_last_n") && init.config.at("penalty_last_n").is_number_integer()) {
+        params.sampling.penalty_last_n = init.config.at("penalty_last_n").get<int>();
+        sampling_changed = true;
+    }
+    if (sampling_changed && octx->ctx_sampler && octx->ctx_llama) {
+        common_sampler_free(octx->ctx_sampler);
+        octx->ctx_sampler = common_sampler_init(llama_get_model(octx->ctx_llama), params.sampling);
     }
 }
 
@@ -909,6 +973,21 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             speech_gate.end_silence_chunks = std::max(
                 1, parsed_init.config.at("vad_end_silence_chunks").get<int>());
         }
+        if (parsed_init.config.contains("barge_in_rms_threshold")
+            && parsed_init.config.at("barge_in_rms_threshold").is_number()) {
+            speech_gate.barge_in_rms = std::max(
+                0.001f, parsed_init.config.at("barge_in_rms_threshold").get<float>());
+        }
+        if (parsed_init.config.contains("barge_in_sustain_rms_threshold")
+            && parsed_init.config.at("barge_in_sustain_rms_threshold").is_number()) {
+            speech_gate.barge_in_sustain_rms = std::max(
+                0.001f, parsed_init.config.at("barge_in_sustain_rms_threshold").get<float>());
+        }
+        if (parsed_init.config.contains("barge_in_required_chunks")
+            && parsed_init.config.at("barge_in_required_chunks").is_number_integer()) {
+            speech_gate.barge_in_required_chunks = std::max(
+                1, parsed_init.config.at("barge_in_required_chunks").get<int>());
+        }
         if (parsed_init.config.contains("reply_listen_prob_scale")
             && parsed_init.config.at("reply_listen_prob_scale").is_number()) {
             reply_listen_prob_scale = std::clamp(
@@ -918,9 +997,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     speech_gate.continue_rms = std::min(speech_gate.continue_rms, speech_gate.start_rms);
     if (parsed_init.mode == "full_duplex") {
         octx->force_listen_used = octx->force_listen_count;
-        LOG_INF("WS /backend: speech gate enabled, start_rms=%.4f continue_rms=%.4f silence_chunks=%d reply_listen_scale=%.2f\n",
+        LOG_INF("WS /backend: speech gate enabled, start_rms=%.4f continue_rms=%.4f silence_chunks=%d reply_listen_scale=%.2f barge_in=%.4f/%.4f x%d\n",
                 speech_gate.start_rms, speech_gate.continue_rms,
-                speech_gate.end_silence_chunks, reply_listen_prob_scale);
+                speech_gate.end_silence_chunks, reply_listen_prob_scale,
+                speech_gate.barge_in_rms, speech_gate.barge_in_sustain_rms,
+                speech_gate.barge_in_required_chunks);
     }
 
     while (true) {
@@ -991,6 +1072,12 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             TempMediaFiles tmp_files;
             std::vector<std::string> extra_image_paths;
             std::vector<std::string> turn_temp_paths;
+            struct TurnMediaChunkFiles {
+                std::string audio_path;
+                std::string image_path;
+                int index = 0;
+            };
+            std::vector<TurnMediaChunkFiles> media_chunk_files;
             int turn_vision_slices = 0;
 
             // Images: take all images from the last user message
@@ -1002,10 +1089,34 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 }
             }
 
-            if (last_user_msg) {
+            for (const auto & chunk : parsed_input.media_chunks) {
+                TurnMediaChunkFiles files;
+                files.index = ++msg_counter;
+                if (!chunk.audio_b64.empty()) {
+                    files.audio_path = TempMediaFiles::write_audio_wav(chunk.audio_b64, session_output_dir, files.index);
+                    if (files.audio_path.empty()) {
+                        for (const auto & path : turn_temp_paths) fs::remove(path);
+                        fail_fast(session_id, "media_chunk_audio_decode_failed");
+                        return;
+                    }
+                    turn_temp_paths.push_back(files.audio_path);
+                }
+                if (!chunk.image_b64.empty()) {
+                    files.image_path = TempMediaFiles::write_image_jpeg(chunk.image_b64, session_output_dir, files.index);
+                    if (files.image_path.empty()) {
+                        for (const auto & path : turn_temp_paths) fs::remove(path);
+                        fail_fast(session_id, "media_chunk_image_decode_failed");
+                        return;
+                    }
+                    turn_temp_paths.push_back(files.image_path);
+                }
+                media_chunk_files.push_back(std::move(files));
+            }
+
+            if (last_user_msg && parsed_input.media_chunks.empty()) {
                 int input_index = ++msg_counter;
                 for (const auto & img_b64 : last_user_msg->image_b64s) {
-                    std::string ipath = TempMediaFiles::write_image_jpeg(img_b64, temp_dir, input_index);
+                    std::string ipath = TempMediaFiles::write_image_jpeg(img_b64, session_output_dir, input_index);
                     if (!ipath.empty()) {
                         tmp_files.image_path = ipath; // last image wins
                     }
@@ -1013,14 +1124,14 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 // Audio: use the first audio from the last user message
                 if (!last_user_msg->audio_b64s.empty()) {
                     tmp_files.audio_path = TempMediaFiles::write_audio_wav(
-                        last_user_msg->audio_b64s[0], temp_dir, input_index);
+                        last_user_msg->audio_b64s[0], session_output_dir, input_index);
                 }
                 for (size_t i = 0; i < last_user_msg->video_b64s.size(); ++i) {
                     const int stack_frames = i < last_user_msg->video_stack_frames.size()
                                            ? last_user_msg->video_stack_frames[i]
                                            : 1;
                     ExtractedVideoMedia video = extract_video_mp4_media(
-                        last_user_msg->video_b64s[i], temp_dir, ++msg_counter, stack_frames);
+                        last_user_msg->video_b64s[i], session_output_dir, ++msg_counter, stack_frames);
                     if (!video.video_path.empty()) {
                         turn_temp_paths.push_back(video.video_path);
                     }
@@ -1052,6 +1163,9 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             std::string prompt = build_turn_based_chatml_body(parsed_msgs, last_user_msg);
 
             turn_vision_slices = (tmp_files.image_path.empty() ? 0 : 1) + (int)extra_image_paths.size();
+            for (const auto & chunk : media_chunk_files) {
+                turn_vision_slices += chunk.image_path.empty() ? 0 : 1;
+            }
             double prefill_ms = 0.0;
             double generate_ms = 0.0;
             int n_past_before_decode = 0;
@@ -1077,26 +1191,38 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         return;
                     }
                 }
-                int input_index = msg_counter > 0 ? msg_counter : ++msg_counter;
-                if (!stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
-                                    input_index, parsed_input.max_slice_nums, prompt)) {
+                bool prefill_ok = true;
+                if (!media_chunk_files.empty()) {
+                    for (const auto & chunk : media_chunk_files) {
+                        if (!stream_prefill(octx, chunk.audio_path, chunk.image_path,
+                                            chunk.index, parsed_input.max_slice_nums, "")) {
+                            prefill_ok = false;
+                            break;
+                        }
+                    }
+                    if (prefill_ok) {
+                        prefill_ok = stream_prefill(octx, "", "", ++msg_counter,
+                                                    parsed_input.max_slice_nums, prompt);
+                    }
+                } else {
+                    int input_index = msg_counter > 0 ? msg_counter : ++msg_counter;
+                    prefill_ok = stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
+                                                input_index, parsed_input.max_slice_nums, prompt);
+                    for (const auto & image_path : extra_image_paths) {
+                        if (!prefill_ok || !stream_prefill(octx, "", image_path,
+                                                          ++msg_counter, parsed_input.max_slice_nums, "")) {
+                            prefill_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (!prefill_ok) {
                     octx->use_tts = prev_use_tts;
                     tmp_files.cleanup();
                     for (const auto & path : extra_image_paths) fs::remove(path);
                     for (const auto & path : turn_temp_paths) fs::remove(path);
                     fail_fast(session_id, "prefill_failed");
                     return;
-                }
-                for (const auto & image_path : extra_image_paths) {
-                    if (!stream_prefill(octx, /*aud*/"", image_path,
-                                        ++msg_counter, parsed_input.max_slice_nums, /*text*/"")) {
-                        octx->use_tts = prev_use_tts;
-                        tmp_files.cleanup();
-                        for (const auto & path : extra_image_paths) fs::remove(path);
-                        for (const auto & path : turn_temp_paths) fs::remove(path);
-                        fail_fast(session_id, "video_frame_prefill_failed");
-                        return;
-                    }
                 }
                 octx->use_tts = prev_use_tts;
                 n_past_before_decode = octx->n_past;
@@ -1263,9 +1389,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             const std::vector<float> input_pcm = b64_to_float32_pcm(parsed_input.audio_b64);
             const DuplexSpeechGate::Observation speech = speech_gate.observe(input_pcm);
             const bool model_turn_ended = octx->current_turn_ended;
+            const bool automatic_barge_in = speech_gate.should_interrupt(speech, model_turn_ended);
+            const bool interrupt_requested = parsed_input.force_listen || automatic_barge_in;
             octx->next_decode_listen_prob_scale = -1.0f;
             const bool vad_allows_decode = speech_gate.allow_decode(
-                speech, model_turn_ended, parsed_input.force_listen);
+                speech, model_turn_ended, interrupt_requested);
+
+            if (automatic_barge_in) {
+                LOG_INF("[VAD] automatic barge-in rms=%.5f peak=%.5f\n", speech.rms, speech.peak);
+            }
 
             if (model_turn_ended) {
                 LOG_INF("[VAD] rms=%.5f peak=%.5f threshold=%.5f speech=%d seen=%d allow_decode=%d\n",
@@ -1400,6 +1532,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             if (decode_thread.joinable()) {
                 decode_thread.join();
             }
+            if (interrupt_requested && pending_listen) {
+                LOG_INF("WS /backend: interrupting active SPEAK for session %s\n", session_id.c_str());
+                omni_duplex_interrupt_output(octx);
+            }
             double generate_ms = elapsed_ms(t_generate_start);
             {
                 const std::string text = sanitize_utf8_stream(utf8_pending, "", true);
@@ -1436,7 +1572,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                     session_id, response_id,
                     make_runtime_metrics(octx, prefill_ms, generate_ms,
                                          elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices)));
+                                         turn_vision_slices),
+                    interrupt_requested));
             }
 
             bool emitted_audio = false;

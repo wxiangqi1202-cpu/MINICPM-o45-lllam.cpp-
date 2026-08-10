@@ -298,9 +298,9 @@ struct omni_context {
     std::atomic<bool> llm_generation_done{false};
     
     // ==================== 双工模式参数 ====================
-    // 每个 chunk 最大生成 token 数（用于限制单次 speak 长度，便于及时响应打断）
-    // 设置为 0 表示无限制
-    int max_new_speak_tokens_per_chunk = 26;
+    // 每个 chunk 最大生成 token 数（默认 10，实际文本 token 约 8 个，匹配 1 秒 TTS 输出）
+    // 设置为 0 时仍会被双工安全范围约束
+    int max_new_speak_tokens_per_chunk = 10;
     
     // listen_prob_scale: 调整 <|listen|> token 的采样概率
     // 1.0: Python 默认
@@ -313,6 +313,11 @@ struct omni_context {
     // 每次 update_session_config 时重置 force_listen_used=0。
     int force_listen_count = 3;
     int force_listen_used  = 0;
+
+    int duplex_turn_response_units = 0;
+    int duplex_turn_text_tokens = 0;
+    int duplex_safety_max_response_units = 30;
+    int duplex_safety_max_text_tokens = 256;
 
     // TTS 采样温度（与 Python TTSSamplingParams.temperature 对齐，默认 0.8）
     // 通过 /v1/stream/update_session_config 的 "tts_temperature" 字段透传
@@ -606,6 +611,8 @@ void omni_duplex_session_end(struct omni_context * ctx_omni);
 bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
                                  int max_wait_ms = 120000,
                                  int idle_ms = 3000);
+
+void omni_duplex_interrupt_output(struct omni_context * ctx_omni);
 
 bool stop_speek(struct omni_context * ctx_omni);
 

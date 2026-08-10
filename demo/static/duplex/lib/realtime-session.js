@@ -488,6 +488,10 @@ export class RealtimeSession {
         this._lastListenTime = recvTime;
         this._wasListening = true;
 
+        if (msg.interrupted) {
+            this.audioPlayer.stopAll();
+            this.onSystemLog('— interrupted by user —');
+        }
         if (this.audioPlayer.turnActive) this.audioPlayer.endTurn();
 
         const result = {

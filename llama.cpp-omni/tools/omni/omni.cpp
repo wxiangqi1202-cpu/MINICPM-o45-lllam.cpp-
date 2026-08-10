@@ -3903,6 +3903,67 @@ static bool sliding_window_drop_next_turn(struct omni_context * ctx_omni) {
     return true;
 }
 
+static bool sliding_window_drop_current_turn_sensor_unit(struct omni_context * ctx_omni) {
+    if (!ctx_omni || !ctx_omni->ctx_llama) return false;
+
+    int position = ctx_omni->system_preserve_length;
+    bool kept_first_input = false;
+    auto candidate = ctx_omni->unit_history.end();
+    int candidate_position = -1;
+
+    for (auto it = ctx_omni->unit_history.begin(); it != ctx_omni->unit_history.end(); ++it) {
+        const bool is_input = it->type == "audio" || it->type == "omni";
+        if (it->turn_id == ctx_omni->current_turn_id && is_input) {
+            if (!kept_first_input) {
+                kept_first_input = true;
+            } else {
+                candidate = it;
+                candidate_position = position;
+                break;
+            }
+        }
+        position += it->length;
+    }
+
+    if (candidate == ctx_omni->unit_history.end() || candidate->length <= 0) return false;
+
+    const int cache_before = get_cache_length(ctx_omni);
+    const int length = candidate->length;
+    llama_memory_t mem = llama_get_memory(ctx_omni->ctx_llama);
+    if (!mem || !llama_memory_seq_rm(mem, 0, candidate_position, candidate_position + length)) {
+        return false;
+    }
+    if (cache_before > candidate_position + length) {
+        llama_memory_seq_add(mem, 0, candidate_position + length, cache_before, -length);
+    }
+
+    ctx_omni->n_past = cache_before - length;
+    ctx_omni->position_offset += length;
+    print_with_timestamp(
+        "[SW] dropped current-turn sensor unit_id=%d type=%s len=%d range=[%d,%d) cache=%d->%d\n",
+        candidate->unit_id, candidate->type.c_str(), length,
+        candidate_position, candidate_position + length, cache_before, ctx_omni->n_past);
+    ctx_omni->unit_history.erase(candidate);
+    return true;
+}
+
+static int sliding_window_next_completed_turn_length(struct omni_context * ctx_omni) {
+    if (!ctx_omni) return 0;
+
+    int earliest_turn = -1;
+    int total_len = 0;
+    for (const auto & entry : ctx_omni->unit_history) {
+        if (entry.type == "system") continue;
+        if (earliest_turn < 0) {
+            earliest_turn = entry.turn_id;
+            if (earliest_turn >= ctx_omni->current_turn_id) return 0;
+        }
+        if (entry.turn_id != earliest_turn) break;
+        total_len += entry.length;
+    }
+    return total_len;
+}
+
 /**
  * 删除最早的一个非 system unit
  */
@@ -3978,18 +4039,26 @@ bool sliding_window_enforce(struct omni_context * ctx_omni) {
         bool dropped_one = false;
 
         if (turn_mode) {
-            // 🔧 [turn 级滑窗 + unit 级兜底]
+            int next_turn_length = sliding_window_next_completed_turn_length(ctx_omni);
+            if (cache_len <= cfg.high_water_tokens &&
+                next_turn_length > 0 &&
+                cache_len - next_turn_length < cfg.low_water_tokens) {
+                print_with_timestamp("[SW] target guard: keeping next completed turn (%d tokens), cache=%d target=%d\n",
+                                     next_turn_length, cache_len, cfg.low_water_tokens);
+                break;
+            }
+
+            // 🔧 [turn 级滑窗 + 当前轮传感器输入兜底]
             //   - 主策略：整 turn 丢（把"用户输入 + 模型回复"当一块记忆），语义连贯；
-            //   - 兜底：当 unit_history 里只剩下当前还没收尾的 turn（drop_next_turn 返回 false）
-            //     时退化到按 unit 丢，避免"一轮超长、整 turn 又丢不动"把长对话卡死。
+            //   - 兜底：只删除当前 turn 中首个输入之后的 audio/omni unit，保留用户问题和全部回复。
             int units_before = (int)ctx_omni->unit_history.size();
             if (sliding_window_drop_next_turn(ctx_omni)) {
                 dropped_turns++;
                 dropped_units += units_before - (int)ctx_omni->unit_history.size();
                 dropped_one = true;
-            } else if (sliding_window_drop_next_unit(ctx_omni)) {
-                unit_fallbacks++;   // fallback 计数（turn 模式专属）
-                dropped_units++;    // 同时计入总量
+            } else if (sliding_window_drop_current_turn_sensor_unit(ctx_omni)) {
+                unit_fallbacks++;
+                dropped_units++;
                 dropped_one = true;
             }
         } else {
@@ -5425,8 +5494,8 @@ void llm_thread_func(omni_context* ctx_omni, common_params* params){
                 // 单工：assistant_prompt 末尾已带 <|im_start|>user\n，文本本身不需要
                 //       任何 <|audio_start|>/<|audio_end|> 之类的 modality 包裹。
                 // 双工：与音频对齐，先 <unit> 再写入文本。
-                else if (!embeds->user_text.empty()) {
-                    if (ctx_omni->duplex_mode) {
+                if (!embeds->user_text.empty()) {
+                    if (ctx_omni->duplex_mode && embeds->vision_embed.empty() && embeds->audio_embed.empty()) {
                         eval_string(ctx_omni, params, "<unit>", params->n_batch, &ctx_omni->n_past, false);
                     }
                     eval_string(ctx_omni, params, embeds->user_text.c_str(), params->n_batch, &ctx_omni->n_past, false);
@@ -6558,6 +6627,34 @@ static void merge_wav_files(const std::string& output_dir, int num_chunks) {
     }
 }
 
+static bool text_ends_sentence(const std::string & text) {
+    static const std::vector<std::string> endings = {
+        "。", "！", "？", ".", "!", "?", ";", "；"
+    };
+    static const std::vector<std::string> trailing = {
+        " ", "\t", "\r", "\n", "”", "’", "\"", "'", ")", "）", "]", "】"
+    };
+
+    size_t end = text.size();
+    bool trimmed = true;
+    while (trimmed && end > 0) {
+        trimmed = false;
+        for (const auto & suffix : trailing) {
+            if (end >= suffix.size() && text.compare(end - suffix.size(), suffix.size(), suffix) == 0) {
+                end -= suffix.size();
+                trimmed = true;
+                break;
+            }
+        }
+    }
+    for (const auto & ending : endings) {
+        if (end >= ending.size() && text.compare(end - ending.size(), ending.size(), ending) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ==============================================================================
 // TTS Thread Function - Duplex Mode
 // 双工模式专用的 TTS 线程函数
@@ -7137,6 +7234,25 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                     
                     if (is_end_of_turn && ctx_omni->duplex_mode) {
                         turn_eos_flushed = true;
+                    } else {
+                        const bool sentence_boundary = text_ends_sentence(llm_text);
+                        const bool reset_tts_kv =
+                            (ctx_omni->tts_n_past_accumulated >= 480 && sentence_boundary) ||
+                            ctx_omni->tts_n_past_accumulated >= 600;
+                        if (reset_tts_kv) {
+                            llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
+                            if (mem) {
+                                llama_memory_seq_rm(mem, 0, 0, -1);
+                            }
+                            print_with_timestamp(
+                                "TTS Duplex: KV reset at n_past=%d sentence_boundary=%d\n",
+                                ctx_omni->tts_n_past_accumulated, (int)sentence_boundary);
+                            ctx_omni->tts_n_past_accumulated = 0;
+                            ctx_omni->tts_all_generated_tokens.clear();
+                            ctx_omni->tts_condition_saved = false;
+                            tts_n_past = 0;
+                            all_audio_tokens.clear();
+                        }
                     }
                 }
             }
@@ -7151,8 +7267,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                 ctx_omni->speek_done = true;
                 ctx_omni->warmup_done = true;
                 speek_cv.notify_all();
-                
-                merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
                 
                 if (ctx_omni->duplex_mode && !accumulated_is_end_of_turn) {
                     // LISTEN/CHUNK_EOS: 保持 TTS 状态
@@ -7238,7 +7352,6 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
             }
             
             // 重置 TTS 状态
-            merge_wav_files(tts_wav_output_dir, chunk_idx + 1);
             llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
             if (mem) {
                 llama_memory_seq_rm(mem, 0, 0, -1);
@@ -10404,23 +10517,21 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
 
         ctx_omni->round_start_positions.push_back(ctx_omni->n_past);
         ctx_omni->current_turn_id++;
+        ctx_omni->duplex_turn_response_units = 0;
+        ctx_omni->duplex_turn_text_tokens = 0;
         return true;
     };
 
-    if (!ctx_omni->current_turn_ended) {
-        int response_units = 0;
-        for (auto it = ctx_omni->unit_history.rbegin(); it != ctx_omni->unit_history.rend(); ++it) {
-            if (it->turn_id != ctx_omni->current_turn_id) {
-                break;
-            }
-            if (it->type == "response" && !it->is_listen) {
-                response_units++;
-            }
-        }
-        if (response_units >= 8) {
-            print_with_timestamp("Duplex decode: response unit limit reached (%d), forcing listen\n", response_units);
-            return emit_forced_listen();
-        }
+    if (!ctx_omni->current_turn_ended &&
+        (ctx_omni->duplex_turn_response_units >= ctx_omni->duplex_safety_max_response_units ||
+         ctx_omni->duplex_turn_text_tokens >= ctx_omni->duplex_safety_max_text_tokens)) {
+        print_with_timestamp(
+            "Duplex decode: safety limit reached (units=%d/%d text_tokens=%d/%d), forcing listen\n",
+            ctx_omni->duplex_turn_response_units,
+            ctx_omni->duplex_safety_max_response_units,
+            ctx_omni->duplex_turn_text_tokens,
+            ctx_omni->duplex_safety_max_text_tokens);
+        return emit_forced_listen();
     }
 
     // ---- TURN_EOS 后强制 listen 2 帧，给用户说话机会 ----
@@ -10442,8 +10553,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
     // ---- 采样主循环（对齐 Realtime API DuplexConfig） ----
     // 每帧一次 streaming_generate：for j in range(max_new_speak_tokens_per_chunk)
     // j 无条件递增，达到上限强制 chunk_eos
-    const int    max_new_tokens_per_unit = 20;  // DuplexConfig.max_new_speak_tokens_per_chunk
-    const size_t max_text_codepoints     = 28;  // Python: len(text) >= 28 强制 chunk_eos
+    const int max_new_tokens_per_unit = std::clamp(
+        ctx_omni->max_new_speak_tokens_per_chunk, 3, 20);
+    const size_t max_text_codepoints = 28;
     bool llm_finish                   = false;
     bool local_is_end_of_turn         = false;
     const int llm_n_embd              = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
@@ -10663,6 +10775,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
             ctx_omni->text_queue.push_back(clean_text);
             ctx_omni->text_cv.notify_all();
         }
+    }
+
+    if (!response.empty()) {
+        ctx_omni->duplex_turn_response_units++;
+        ctx_omni->duplex_turn_text_tokens += (int)chunk_token_ids.size();
     }
 
     // 推送到 TTS queue
@@ -11242,6 +11359,9 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 } else {
                     LOG_WRN("%s: audio encoding failed, skipping audio for this frame\n", __func__);
                 }
+            }
+            if (!text.empty()) {
+                eval_string(ctx_omni, ctx_omni->params, text.c_str(), ctx_omni->params->n_batch, &ctx_omni->n_past, false);
             }
         }
         else {
@@ -12315,6 +12435,19 @@ void omni_duplex_session_end(struct omni_context * ctx_omni) {
     delete sess;
     ctx_omni->duplex_session = nullptr;
     print_with_timestamp("omni_duplex_session_end: session destroyed\n");
+}
+
+void omni_duplex_interrupt_output(struct omni_context * ctx_omni) {
+    if (!ctx_omni) return;
+
+    ctx_omni->break_event.store(true);
+    stop_speek(ctx_omni);
+    if (ctx_omni->tts_thread_info) {
+        ctx_omni->tts_thread_info->cv.notify_all();
+    }
+    if (ctx_omni->t2w_thread_info) {
+        ctx_omni->t2w_thread_info->cv.notify_all();
+    }
 }
 
 bool stop_speek(struct omni_context * ctx_omni){
