@@ -2074,6 +2074,14 @@ class Token2Mel {
 
     void reset_stream();
 
+    bool set_speaker_embedding(const std::vector<float> & speaker_embedding) {
+        if (!stream_started_ || speaker_embedding.size() != kSpkDim) {
+            return false;
+        }
+        spk_bc_ = speaker_embedding;
+        return true;
+    }
+
     bool is_ane_mode() const { return backend_kind_ == Backend::ANE; }
 
     static constexpr int32_t kMelChannels  = 80;
@@ -2231,6 +2239,10 @@ class Token2Wav {
 
     void reset_stream();
 
+    bool set_speaker_embedding(const std::vector<float> & speaker_embedding) {
+        return t2m_.set_speaker_embedding(speaker_embedding);
+    }
+
     static constexpr int32_t kSampleRate = omni::vocoder::hifigan2::hg2_hift_generator::HG2_SAMPLING_RATE;
 
   private:
@@ -2277,6 +2289,9 @@ struct Token2WavSession {
                                  float               temperature         = 1.0f,
                                  const std::string & coreml_model_path  = "");
 
+    bool switch_prompt_bundle(const std::string & prompt_bundle_dir,
+                              int n_timesteps = 10, float temperature = 1.0f);
+
     bool feed_tokens(const int32_t * tokens, int64_t n_tokens, bool is_final, std::vector<float> & wave_bt_out);
 
     bool feed_tokens(const std::vector<int32_t> & tokens, bool is_final, std::vector<float> & wave_bt_out) {
@@ -2310,6 +2325,10 @@ struct Token2WavSession {
     }
 
     void reset();
+
+    bool set_speaker_embedding(const std::vector<float> & speaker_embedding);
+    bool restart_with_prompt_cache_and_speaker(const std::string & prompt_cache_gguf_path,
+                                                const std::vector<float> & speaker_embedding);
 
     Token2Wav t2w;
 

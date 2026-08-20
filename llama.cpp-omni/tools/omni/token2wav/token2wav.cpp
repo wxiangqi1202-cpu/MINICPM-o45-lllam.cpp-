@@ -63,6 +63,16 @@ bool Token2WavSession::init_from_prompt_bundle(const std::string & encoder_gguf,
     return true;
 }
 
+bool Token2WavSession::switch_prompt_bundle(const std::string & prompt_bundle_dir,
+                                            int n_timesteps, float temperature) {
+    reset();
+    Token2Mel::PromptBundle prompt;
+    if (!Token2Mel::load_prompt_bundle_dir(prompt_bundle_dir, prompt)) {
+        return false;
+    }
+    return t2w.start_stream_with_prompt(prompt, n_timesteps, temperature);
+}
+
 bool Token2WavSession::feed_window(const int32_t *      tokens,
                                    int64_t              n_tokens,
                                    bool                 is_final,
@@ -177,6 +187,27 @@ bool Token2WavSession::feed_tokens(const int32_t *              tokens,
     }
 
     return true;
+}
+
+bool Token2WavSession::set_speaker_embedding(const std::vector<float> & speaker_embedding) {
+    if (speaker_embedding.size() != Token2Mel::kSpkDim) {
+        return false;
+    }
+    pending_.clear();
+    return t2w.set_speaker_embedding(speaker_embedding);
+}
+
+bool Token2WavSession::restart_with_prompt_cache_and_speaker(
+        const std::string & prompt_cache_gguf_path,
+        const std::vector<float> & speaker_embedding) {
+    if (speaker_embedding.size() != Token2Mel::kSpkDim) {
+        return false;
+    }
+    pending_.clear();
+    if (!t2w.start_stream_with_prompt_cache_gguf(prompt_cache_gguf_path)) {
+        return false;
+    }
+    return t2w.set_speaker_embedding(speaker_embedding);
 }
 
 void Token2WavSession::reset() {

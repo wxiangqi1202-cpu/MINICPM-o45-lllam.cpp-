@@ -849,6 +849,27 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         return;
     }
 
+    if (parsed_init.config.contains("tts_speaker_embedding") &&
+        parsed_init.config.at("tts_speaker_embedding").is_array()) {
+        std::vector<float> speaker_embedding;
+        for (const auto & value : parsed_init.config.at("tts_speaker_embedding")) {
+            if (!value.is_number()) {
+                speaker_embedding.clear();
+                break;
+            }
+            speaker_embedding.push_back(value.get<float>());
+        }
+        bool speaker_embedding_set = false;
+        {
+            std::lock_guard<std::mutex> lock(octx_mutex);
+            speaker_embedding_set = omni_set_token2wav_speaker_embedding(octx, speaker_embedding);
+        }
+        if (!speaker_embedding_set) {
+            fail_fast(session_id, "tts_speaker_embedding_failed");
+            return;
+        }
+    }
+
     // Full-duplex requires index=0 prefill before the first frame. This
     // initializes the system prompt and starts the duplex encoder/LLM pipeline.
     if (parsed_init.mode == "full_duplex" || !parsed_init.ref_audio_b64.empty()) {

@@ -287,8 +287,13 @@ int main(int argc, char ** argv) {
         }
 
         // SSE streaming
+        auto decode_once = std::make_shared<std::atomic<bool>>(false);
         res.set_chunked_content_provider("text/event-stream",
-            [&](size_t, httplib::DataSink & sink) -> bool {
+            [&, debug_dir, round_idx, decode_once](size_t, httplib::DataSink & sink) -> bool {
+                if (decode_once->exchange(true)) {
+                    sink.done();
+                    return false;
+                }
                 // reset state
                 {
                     std::lock_guard<std::mutex> lock(state.octx->text_mtx);
@@ -326,6 +331,7 @@ int main(int argc, char ** argv) {
 
                         if (!server_sent_event(sink, ev)) {
                             if (worker.joinable()) worker.join();
+                            sink.done();
                             return false;
                         }
                         lk.lock();
@@ -336,10 +342,27 @@ int main(int argc, char ** argv) {
 
                 if (worker.joinable()) worker.join();
 
+                json metrics = {{"event", "metrics"}};
+                {
+                    std::lock_guard<std::mutex> lock(state.octx->stage_timings_mtx);
+                    if (state.octx->last_chunk_timings.valid) {
+                        metrics["cnt"] = state.octx->last_chunk_timings.index;
+                        metrics["vpm_ms"] = state.octx->last_chunk_timings.vpm_ms;
+                        metrics["apm_ms"] = state.octx->last_chunk_timings.apm_ms;
+                        metrics["llm_prefill_ms"] = state.octx->last_chunk_timings.llm_prefill_ms;
+                        metrics["cost_llm_ms"] = state.octx->last_chunk_timings.llm_decode_ms;
+                    }
+                }
+                if (!server_sent_event(sink, metrics)) {
+                    sink.done();
+                    return false;
+                }
+
                 // send done
                 static const std::string ev_done = "data: [DONE]\n\n";
                 sink.write(ev_done.data(), ev_done.size());
-                return true;
+                sink.done();
+                return false;
             });
     });
 
