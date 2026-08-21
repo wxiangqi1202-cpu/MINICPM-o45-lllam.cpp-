@@ -1,0 +1,12 @@
+/*.zip
+/*.zip.sha256
+/submission.zip
+/demo可用视频.mp4
+/MiniCPM-o-Demo/
+/llama.cpp-omni/build*
+/llama.cpp-omni/runtime-910b2/
+/llama.cpp-omni/evaluation/output/
+/llama.cpp-omni/tools/omni/output*/
+**/__pycache__/
+**/core.*
+*.log
