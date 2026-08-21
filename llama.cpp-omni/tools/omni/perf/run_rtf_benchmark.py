@@ -105,7 +105,7 @@ def parse_report(report_path: Path) -> dict[str, Any]:
     worker = workers[0]
     if not isinstance(worker, dict) or type(worker.get("rc")) is not int or worker["rc"] != 0:
         raise BenchmarkError("worker must finish with integer rc=0")
-    if worker.get("worker_id") != 0 or worker.get("device_id") != 0 or worker.get("round") != 1:
+    if worker.get("worker_id") != 0 or str(worker.get("device_id")) != "0" or worker.get("round") != 1:
         raise BenchmarkError("worker must be worker 0 on device 0 in round 1")
     speak = require_dict(root.get("e2e_speak_recv_to_wav_poll_ms"), "e2e_speak_recv_to_wav_poll_ms")
     if not isinstance(speak.get("n"), int) or isinstance(speak.get("n"), bool) or speak["n"] <= 0:
@@ -373,8 +373,8 @@ def run_benchmark(args: argparse.Namespace) -> Path | None:
     metadata = git_metadata(repository)
     output_dir = results_root / metadata["commit"] / args.label
     summary_path = output_dir / "summary.json"
-    if summary_path.exists():
-        raise BenchmarkError(f"summary already exists: {summary_path}")
+    if output_dir.exists():
+        raise BenchmarkError(f"result label already exists: {output_dir}")
 
     baseline_path = args.baseline_summary.expanduser().resolve() if args.baseline_summary else None
     baseline_median = load_baseline_median(baseline_path)
