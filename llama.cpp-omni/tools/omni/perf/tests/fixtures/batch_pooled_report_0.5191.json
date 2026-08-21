@@ -1,0 +1,58 @@
+{
+  "batch_core_rtf": 0.5191,
+  "batch_id": "rts_20260820_194839_154835",
+  "batch_validity": {
+    "core_sufficient": true,
+    "data_valid": true,
+    "fatal_reasons": [],
+    "realtime_eligible": true,
+    "realtime_failed_count": 0,
+    "score_eligible": true
+  },
+  "e2e_speak_recv_to_wav_poll_ms": {
+    "max_ms": 1100.0,
+    "mean_ms": 790.5,
+    "median_ms": 760.0,
+    "min_ms": 500.0,
+    "n": 18
+  },
+  "min_core_frames": 3,
+  "n_core_frames": 10,
+  "rtf": {
+    "audio_total_ms": 17840.0,
+    "available": true,
+    "compute_total_ms": 10348.5,
+    "core": {
+      "audio_total_ms": 10000.0,
+      "available": true,
+      "compute_total_ms": 5191.1,
+      "n_frames": 10,
+      "rtf_aggregate": 0.5191,
+      "stage_rtf": {
+        "encode": 0.1006,
+        "llm_decode": 0.1611,
+        "llm_prefill": 0.02,
+        "token2wav": 0.1506,
+        "tts": 0.0867
+      }
+    },
+    "n_frames": 18,
+    "n_wav": 19,
+    "rtf_aggregate": 0.5801,
+    "stage_rtf": {
+      "encode": 0.11,
+      "llm_decode": 0.18,
+      "llm_prefill": 0.021,
+      "token2wav": 0.1741,
+      "tts": 0.095
+    }
+  },
+  "workers": [
+    {
+      "device_id": 0,
+      "rc": 0,
+      "round": 1,
+      "worker_id": 0
+    }
+  ]
+}
