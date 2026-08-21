@@ -12,6 +12,7 @@
 #include "coreml/omni_coreml.h"
 #endif
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -34,6 +35,19 @@
 
 
 struct omni_logger_state g_logger_state = {GGML_LOG_LEVEL_CONT, omni_log_callback_default, NULL};
+
+static bool omni_cann_profile_verbose() {
+    static const bool enabled = []() {
+        const char * value = std::getenv("GGML_CANN_PROFILE");
+        if (value == nullptr) {
+            return false;
+        }
+        std::string normalized(value);
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(), ::tolower);
+        return normalized == "verbose";
+    }();
+    return enabled;
+}
 
 enum ffn_op_type {
     FFN_GELU,
@@ -2326,12 +2340,19 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
     }
 
     // build the inference graph
-    auto t_build_begin = std::chrono::high_resolution_clock::now();
+    const bool profile_verbose = omni_cann_profile_verbose();
+    std::chrono::high_resolution_clock::time_point t_build_begin;
+    if (profile_verbose) {
+        t_build_begin = std::chrono::high_resolution_clock::now();
+    }
     ctx->debug_print_tensors.clear();
     ggml_backend_sched_reset(ctx->sched.get());
     ggml_cgraph * gf = vision_image_build_graph(ctx, imgs);
     ggml_backend_sched_alloc_graph(ctx->sched.get(), gf);
-    auto t_build_end = std::chrono::high_resolution_clock::now();
+    std::chrono::high_resolution_clock::time_point t_build_end;
+    if (profile_verbose) {
+        t_build_end = std::chrono::high_resolution_clock::now();
+    }
 
     // set inputs
     const auto & model   = ctx->model;
@@ -2522,10 +2543,13 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
         }
     }
 
-    auto t_vpm_begin = std::chrono::high_resolution_clock::now();
+    std::chrono::high_resolution_clock::time_point t_vpm_begin;
+    if (profile_verbose) {
+        t_vpm_begin = std::chrono::high_resolution_clock::now();
+    }
     auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
-    auto t_vpm_end = std::chrono::high_resolution_clock::now();
-    {
+    if (profile_verbose) {
+        auto t_vpm_end = std::chrono::high_resolution_clock::now();
         double build_ms = std::chrono::duration<double, std::milli>(t_build_end - t_build_begin).count();
         double vpm_ms = std::chrono::duration<double, std::milli>(t_vpm_end - t_vpm_begin).count();
         int n_splits = ggml_backend_sched_get_n_splits(ctx->sched.get());

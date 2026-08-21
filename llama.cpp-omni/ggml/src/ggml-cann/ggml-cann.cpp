@@ -76,6 +76,39 @@
 // Thread-local variable to record the current device of this thread.
 thread_local int g_current_cann_device = -1;
 
+enum class cann_profile_level {
+    off,
+    summary,
+    verbose,
+};
+
+static cann_profile_level get_cann_profile_level() {
+    static const cann_profile_level level = []() {
+        const char * value = std::getenv("GGML_CANN_PROFILE");
+        if (value == nullptr) {
+            return cann_profile_level::off;
+        }
+        std::string normalized(value);
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(), ::tolower);
+        if (normalized == "verbose") {
+            return cann_profile_level::verbose;
+        }
+        if (normalized == "summary") {
+            return cann_profile_level::summary;
+        }
+        return cann_profile_level::off;
+    }();
+    return level;
+}
+
+static bool cann_profile_enabled() {
+    return get_cann_profile_level() != cann_profile_level::off;
+}
+
+static bool cann_profile_verbose() {
+    return get_cann_profile_level() == cann_profile_level::verbose;
+}
+
 // [MEMCPY_PROF] 追踪 aclrtMemcpy 调用来源
 struct MemcpyProf {
     std::atomic<int> h2d_count{0};
@@ -85,9 +118,14 @@ struct MemcpyProf {
     std::atomic<long long> d2h_bytes{0};
     std::atomic<long long> d2d_bytes{0};
     std::atomic<int> call_count{0};
+    std::mutex mutex;
     int skip_count = 10;
     int collect_count = 20;
     void record(int dir, size_t size) {
+        if (!cann_profile_enabled()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
         int c = call_count.fetch_add(1);
         if (c < skip_count || c >= skip_count + collect_count) return;
         switch (dir) {
@@ -2338,12 +2376,15 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
         // [OP_TYPE_PROF] 按算子类型累计耗时
         // 热启动模式：跳过前 100 次（warmup），采集 100-200 次（热启动）
         struct OpTiming { double total_ms = 0; int count = 0; };
-        static std::map<ggml_op, OpTiming> op_timings;
-        static int prof_call_count = 0;
+        static thread_local std::map<ggml_op, OpTiming> op_timings;
+        static thread_local int prof_call_count = 0;
         static int prof_skip = 10;  // 跳过前 10 次（warmup）
         static int prof_collect = 20;  // 采集 20 次
-        bool do_prof = (prof_call_count >= prof_skip && prof_call_count < prof_skip + prof_collect);
-        prof_call_count++;
+        const bool profile_enabled = cann_profile_enabled();
+        bool do_prof = profile_enabled && prof_call_count >= prof_skip && prof_call_count < prof_skip + prof_collect;
+        if (profile_enabled) {
+            prof_call_count++;
+        }
 
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
@@ -2393,7 +2434,7 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
         }
 
         // [OP_TYPE_PROF] 打印结果（热启动采集结束后）
-        if (prof_call_count == prof_skip + prof_collect) {
+        if (profile_enabled && prof_call_count == prof_skip + prof_collect) {
             std::vector<std::pair<ggml_op, OpTiming>> sorted(op_timings.begin(), op_timings.end());
             std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
                 return a.second.total_ms > b.second.total_ms;
@@ -2401,13 +2442,16 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             std::fprintf(stderr, "\n[OP_TYPE_PROF] ===== per-op-type timing (hot-start, calls %d-%d) =====\n",
                          prof_skip, prof_skip + prof_collect - 1);
             double grand_total = 0;
+            int grand_count = 0;
             for (auto & [op, t] : sorted) {
                 double avg = t.count > 0 ? t.total_ms / t.count : 0;
                 std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms avg=%6.2fms\n",
                              ggml_op_name(op), t.count, t.total_ms, avg);
                 grand_total += t.total_ms;
+                grand_count += t.count;
             }
-            std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms\n", "GRAND TOTAL", 0, grand_total);
+            std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms\n",
+                         "GRAND TOTAL", grand_count, grand_total);
             std::fprintf(stderr, "[OP_TYPE_PROF] ===== end =====\n\n");
         }
     }
@@ -2423,13 +2467,16 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
         }
 
         // [GRAPH_PROF] CANN graph 执行计时（热启动）
-        static int g_graph_prof_count = 0;
-        static double g_graph_prof_total_ms = 0.0;
+        static thread_local int g_graph_prof_count = 0;
+        static thread_local double g_graph_prof_total_ms = 0.0;
         static int g_graph_prof_skip = 10;
         static int g_graph_prof_collect = 50;
-        bool do_graph_prof = (g_graph_prof_count >= g_graph_prof_skip &&
-                              g_graph_prof_count < g_graph_prof_skip + g_graph_prof_collect);
-        g_graph_prof_count++;
+        const bool graph_profile_enabled = cann_profile_enabled();
+        bool do_graph_prof = graph_profile_enabled && g_graph_prof_count >= g_graph_prof_skip &&
+                             g_graph_prof_count < g_graph_prof_skip + g_graph_prof_collect;
+        if (graph_profile_enabled) {
+            g_graph_prof_count++;
+        }
 
         if (do_graph_prof) {
             auto t0 = std::chrono::steady_clock::now();
@@ -2441,7 +2488,7 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
             ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
         }
 
-        if (g_graph_prof_count == g_graph_prof_skip + g_graph_prof_collect) {
+        if (graph_profile_enabled && g_graph_prof_count == g_graph_prof_skip + g_graph_prof_collect) {
             fprintf(stderr, "\n[GRAPH_PROF] ===== CANN graph execution timing (hot-start, calls %d-%d) =====\n",
                     g_graph_prof_skip, g_graph_prof_skip + g_graph_prof_collect - 1);
             fprintf(stderr, "[GRAPH_PROF] graph_exec: count=%d total=%.1fms avg=%.2fms\n",
@@ -2500,20 +2547,20 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
         graph_capture_required = !cann_ctx->graph_lru_cache.find_and_move_to_front(cgraph);
 
         // [TTS_GRAPH_PROF] 打印 TTS graph cache 状态
-        {
-            static int _graph_prof_count = 0;
-            if (_graph_prof_count < 10) {
+        if (cann_profile_verbose()) {
+            static std::atomic<int> graph_prof_count{0};
+            const int profile_index = graph_prof_count.fetch_add(1);
+            if (profile_index < 10) {
                 bool has_fa = false;
                 int n_nodes = cgraph->n_nodes;
                 for (int i = 0; i < n_nodes && !has_fa; i++) {
                     if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT) has_fa = true;
                 }
                 std::fprintf(stderr, "[TTS_GRAPH_PROF] #%d n_nodes=%d capture=%s flash_attn=%s cache_size=%zu\n",
-                             _graph_prof_count, n_nodes,
+                             profile_index, n_nodes,
                              graph_capture_required ? "YES(cold)" : "NO(replay)",
                              has_fa ? "YES" : "NO",
                              cann_ctx->graph_lru_cache.cache_list.size());
-                _graph_prof_count++;
             }
         }
 
