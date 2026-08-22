@@ -3014,6 +3014,7 @@ ggml_tensor * ueEspnetRelPositionalEncoding::build_position_encoding_placeholder
         ggml_set_name(t, name);
     }
     ggml_set_input(t);
+    ggml_set_output(t);
     return t;
 }
 ggml_tensor * ueEspnetRelPositionalEncoding::build_forward_graph(ggml_context * ctx,
@@ -7951,7 +7952,6 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
         backend_tensor_set(loader_.backend(), sess_->chunk_token_ids_tb, token_tb.data(),
                                          token_tb.size() * sizeof(int32_t));
         backend_tensor_set(loader_.backend(), sess_->spk_cb, spk_cb.data(), spk_cb.size() * sizeof(float));
-        runner_feed_enc_stream_pos(loader_.backend(), sess_->ctx, loader_.encoder());
         _t2m_upload = _t.elapsed_ms();
     }
     const int     call_id      = last_chunk ? sess_->call_id_last : sess_->call_id_nonlast;
