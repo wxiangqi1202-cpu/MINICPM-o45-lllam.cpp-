@@ -381,6 +381,11 @@ struct omni_context {
         double llm_decode_ms = 0.0;
         double tts_ms = 0.0;
         double token2wav_ms = 0.0;
+        bool   audio_expected = false;
+        bool   audio_ok = true;
+        bool   vision_expected = false;
+        bool   vision_ok = true;
+        bool   media_error = false;
         bool   valid = false;
     } last_chunk_timings;
     double speak_tts_ms_acc = 0.0;

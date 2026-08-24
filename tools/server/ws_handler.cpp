@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -16,7 +15,6 @@
 #include "protocol.h"
 #include "omni.h"
 #include "common.h"
-#include "sampling.h"
 #include "llama.h"
 #include "log.h"
 #include "audition.h"
@@ -28,100 +26,6 @@ static double elapsed_ms(std::chrono::steady_clock::time_point start,
                          std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now()) {
     return std::chrono::duration<double, std::milli>(end - start).count();
 }
-
-struct DuplexSpeechGate {
-    struct Observation {
-        float rms = 0.0f;
-        float peak = 0.0f;
-        float threshold = 0.0f;
-        bool speech = false;
-    };
-
-    float start_rms = 0.015f;
-    float continue_rms = 0.006f;
-    float barge_in_rms = 0.030f;
-    float barge_in_sustain_rms = 0.015f;
-    int end_silence_chunks = 1;
-    int barge_in_required_chunks = 2;
-    bool waiting_for_user = true;
-    bool user_speech_seen = false;
-    int silence_chunks = 0;
-    int barge_in_chunks = 0;
-
-    Observation observe(const std::vector<float> & samples) {
-        Observation result;
-        result.threshold = user_speech_seen ? continue_rms : start_rms;
-        if (samples.empty()) {
-            return result;
-        }
-
-        double sum_squares = 0.0;
-        for (float sample : samples) {
-            const float magnitude = std::abs(sample);
-            result.peak = std::max(result.peak, magnitude);
-            sum_squares += static_cast<double>(sample) * sample;
-        }
-        result.rms = static_cast<float>(std::sqrt(sum_squares / samples.size()));
-        result.speech = result.rms >= result.threshold;
-        return result;
-    }
-
-    bool should_interrupt(const Observation & observation, bool model_turn_ended) {
-        if (model_turn_ended) {
-            barge_in_chunks = 0;
-            return false;
-        }
-        if (observation.rms >= barge_in_rms) {
-            barge_in_chunks = 0;
-            return true;
-        }
-        if (observation.rms >= barge_in_sustain_rms) {
-            barge_in_chunks++;
-            if (barge_in_chunks >= barge_in_required_chunks) {
-                barge_in_chunks = 0;
-                return true;
-            }
-        } else {
-            barge_in_chunks = 0;
-        }
-        return false;
-    }
-
-    bool allow_decode(const Observation & observation, bool model_turn_ended, bool hold_listen) {
-        if (hold_listen) {
-            waiting_for_user = true;
-            if (observation.speech) {
-                user_speech_seen = true;
-                silence_chunks = 0;
-            }
-            return false;
-        }
-        if (!model_turn_ended) {
-            waiting_for_user = false;
-            return true;
-        }
-
-        waiting_for_user = true;
-        if (observation.speech) {
-            user_speech_seen = true;
-            silence_chunks = 0;
-            return false;
-        }
-        if (!user_speech_seen) {
-            return false;
-        }
-
-        silence_chunks++;
-        if (silence_chunks < end_silence_chunks) {
-            return false;
-        }
-
-        waiting_for_user = false;
-        user_speech_seen = false;
-        silence_chunks = 0;
-        return true;
-    }
-};
 
 static bool utf8_cont(unsigned char c) {
     return (c & 0xC0) == 0x80;
@@ -136,12 +40,6 @@ static std::string sanitize_utf8_stream(std::string & pending,
     static const std::string replacement = "\xEF\xBF\xBD";
     std::string input = pending + fragment;
     pending.clear();
-
-    // Filter out '?' (0x3F) characters that come from audio token detokenization.
-    // Audio tokens (ID 151687-158248) detokenize to '?' in the LLM response,
-    // and these should NOT appear in the text output sent to the client.
-    // We only filter standalone '?' runs (3+ consecutive), not legitimate '?' in text.
-    // Single '?' in actual text (like "吗？") are kept.
 
     std::string out;
     size_t i = 0;
@@ -193,21 +91,6 @@ static std::string sanitize_utf8_stream(std::string & pending,
 
         out.append(input, i, need + 1);
         i += need + 1;
-    }
-
-    // Post-filter: remove ASCII '?' (0x3F) characters that come from audio token detokenization.
-    // Audio tokens (ID 151687-158248) detokenize to ASCII '?' (0x3F, 1 byte).
-    // Real Chinese question marks use fullwidth ？ (U+FF1F, 3 bytes EF BC 9F),
-    // so removing all 0x3F is safe and won't affect legitimate text.
-    {
-        std::string filtered;
-        filtered.reserve(out.size());
-        for (size_t j = 0; j < out.size(); j++) {
-            if (static_cast<unsigned char>(out[j]) != 0x3F) {
-                filtered.push_back(out[j]);
-            }
-        }
-        out = std::move(filtered);
     }
 
     if (flush && !pending.empty()) {
@@ -297,20 +180,8 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->duplex_mode = duplex_mode;
     octx->base_output_dir = output_dir;
 
-    // [对齐 Python] 全双工模式启用滑动窗口，防止 KV cache 过长导致模型退化
-    // CANN Flash Attention 使用 F16 内部计算，n_past > ~770 时 softmax 精度不足
-    // 导致模型输出退化为 ///。滑窗在退化阈值前裁剪 KV cache。
-    if (duplex_mode) {
-        octx->sliding_window_config.mode = "turn";
-        octx->sliding_window_config.high_water_tokens = 700;
-        octx->sliding_window_config.low_water_tokens = 450;
-    } else {
-        octx->sliding_window_config.mode = "off";
-    }
-
     octx->break_event.store(false);
-    octx->current_turn_ended = true;  // [对齐 Python] 初始为 true（等待用户说话，不强制模型说）
-    octx->listen_prob_scale = 1.0f;
+    octx->current_turn_ended = false;
     octx->llm_generation_done = false;
     octx->need_speek = false;
     octx->speek_done = true;
@@ -321,18 +192,6 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->simplex_round_idx = 0;
     octx->wav_turn_base = 0;
     octx->round_start_positions.clear();
-    octx->unit_history.clear();
-    octx->next_unit_id = 0;
-    octx->pending_unit_id = -1;
-    octx->pending_unit_start_cache_len = 0;
-    octx->system_preserve_length = 0;
-    octx->position_offset = 0;
-    octx->sliding_event_count = 0;
-    octx->total_dropped_tokens = 0;
-    octx->total_dropped_units = 0;
-    octx->total_dropped_turns = 0;
-    octx->total_unit_fallbacks = 0;
-    octx->current_turn_id = 0;
     octx->force_listen_used = 0;
 
     octx->tts_all_generated_tokens.clear();
@@ -348,13 +207,13 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     if (octx->ctx_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/true);
+            llama_memory_clear(mem, /*data=*/false);
         }
     }
     if (octx->ctx_tts_llama) {
         llama_memory_t mem = llama_get_memory(octx->ctx_tts_llama);
         if (mem) {
-            llama_memory_clear(mem, /*data=*/true);
+            llama_memory_clear(mem, /*data=*/false);
         }
     }
     if (octx->ctx_audio) {
@@ -372,21 +231,9 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
 // Apply the optional opaque init.config (sampling/decoding knobs, §6) onto the
 // context and params. Unknown/missing keys are left at model defaults.
 static void apply_session_config(common_params & params, omni_context * octx, const ParsedSessionInit & init) {
-    params.sampling.seed = LLAMA_DEFAULT_SEED;
-    params.sampling.temp = 0.7f;
-    params.sampling.top_k = 20;
-    params.sampling.top_p = 0.8f;
-    params.sampling.penalty_repeat = 1.05f;
-    params.sampling.penalty_last_n = 512;
-    octx->length_penalty = 1.1f;
     if (!init.config.is_object()) {
-        if (octx->ctx_sampler && octx->ctx_llama) {
-            common_sampler_free(octx->ctx_sampler);
-            octx->ctx_sampler = common_sampler_init(llama_get_model(octx->ctx_llama), params.sampling);
-        }
         return;
     }
-    bool sampling_changed = true;
     if (init.config.contains("length_penalty") && init.config.at("length_penalty").is_number()) {
         octx->length_penalty = init.config.at("length_penalty").get<float>();
     }
@@ -405,31 +252,12 @@ static void apply_session_config(common_params & params, omni_context * octx, co
     }
     if (init.config.contains("temperature") && init.config.at("temperature").is_number()) {
         params.sampling.temp = init.config.at("temperature").get<float>();
-        sampling_changed = true;
     }
     if (init.config.contains("top_p") && init.config.at("top_p").is_number()) {
         params.sampling.top_p = init.config.at("top_p").get<float>();
-        sampling_changed = true;
     }
     if (init.config.contains("top_k") && init.config.at("top_k").is_number_integer()) {
         params.sampling.top_k = init.config.at("top_k").get<int>();
-        sampling_changed = true;
-    }
-    if (init.config.contains("seed") && init.config.at("seed").is_number_unsigned()) {
-        params.sampling.seed = init.config.at("seed").get<uint32_t>();
-        sampling_changed = true;
-    }
-    if (init.config.contains("penalty_repeat") && init.config.at("penalty_repeat").is_number()) {
-        params.sampling.penalty_repeat = init.config.at("penalty_repeat").get<float>();
-        sampling_changed = true;
-    }
-    if (init.config.contains("penalty_last_n") && init.config.at("penalty_last_n").is_number_integer()) {
-        params.sampling.penalty_last_n = init.config.at("penalty_last_n").get<int>();
-        sampling_changed = true;
-    }
-    if (sampling_changed && octx->ctx_sampler && octx->ctx_llama) {
-        common_sampler_free(octx->ctx_sampler);
-        octx->ctx_sampler = common_sampler_init(llama_get_model(octx->ctx_llama), params.sampling);
     }
 }
 
@@ -729,13 +557,6 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
     octx->duplex_mode = duplex_mode;
     apply_session_config(p, octx, init);
 
-    // [对齐 Python] 全双工模式启用滑动窗口
-    if (duplex_mode) {
-        octx->sliding_window_config.mode = "turn";
-        octx->sliding_window_config.high_water_tokens = 700;
-        octx->sliding_window_config.low_water_tokens = 450;
-    }
-
     // Voice clone / system prompt
     if (!init.system_prompt.empty()) {
         octx->omni_assistant_prompt = init.system_prompt;
@@ -757,8 +578,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         llama_model * model,
                         llama_context * ctx,
                         omni_context *& shared_octx,
-                        std::mutex & octx_mutex,
-                        const std::string & mode_override) {
+                        std::mutex & octx_mutex) {
     const std::string temp_dir = (fs::temp_directory_path() / "omni_ws").string();
     fs::create_directories(temp_dir);
     int msg_counter = 0;
@@ -810,10 +630,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         return;
     }
 
-    if (!mode_override.empty()) {
-        parsed_init.mode = mode_override;
-    }
-
     // ================================================================
     // Step 2: Allocate & activate session, create omni_context
     // ================================================================
@@ -835,27 +651,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     if (!octx) {
         fail_fast(session_id, "omni_init_failed");
         return;
-    }
-
-    if (parsed_init.config.contains("tts_speaker_embedding") &&
-        parsed_init.config.at("tts_speaker_embedding").is_array()) {
-        std::vector<float> speaker_embedding;
-        for (const auto & value : parsed_init.config.at("tts_speaker_embedding")) {
-            if (!value.is_number()) {
-                speaker_embedding.clear();
-                break;
-            }
-            speaker_embedding.push_back(value.get<float>());
-        }
-        bool speaker_embedding_set = false;
-        {
-            std::lock_guard<std::mutex> lock(octx_mutex);
-            speaker_embedding_set = omni_set_token2wav_speaker_embedding(octx, speaker_embedding);
-        }
-        if (!speaker_embedding_set) {
-            fail_fast(session_id, "tts_speaker_embedding_failed");
-            return;
-        }
     }
 
     // Full-duplex requires index=0 prefill before the first frame. This
@@ -934,7 +729,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                     audio_state->accum.insert(audio_state->accum.end(),
                                               samples, samples + n_samples);
                 }
-                LOG_INF("audio_cb: accumulated %d samples (total=%zu)\n", n_samples, audio_state->accum.size());
                 return;
             }
         }
@@ -951,11 +745,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             ProtocolMetrics metrics = make_runtime_metrics(
                 audio_state->octx, 0.0, 0.0, elapsed_ms(response_start));
             json ev = make_audio_delta(audio_state->session_id, response_id, b64, metrics);
-            bool ok = audio_state->ws->send(ev.dump());
-            LOG_INF("audio_cb: sent %d samples (%d bytes b64), ws_send=%s\n",
-                    n_samples, (int)b64.size(), ok ? "ok" : "FAIL");
-        } else {
-            LOG_WRN("audio_cb: ws not open or null, dropping %d samples\n", n_samples);
+            audio_state->ws->send(ev.dump());
         }
     };
 
@@ -986,10 +776,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
         }
 
         if (msg_type != "input.append") {
-            if (msg_type == "session.close") {
-                send_event(make_session_closed(session_id, "client_closed"));
-                break;
-            }
+            // Unknown or invalid type after init → fail-fast
             LOG_ERR("WS /backend: unexpected message type '%s' from session %s\n",
                     msg_type.c_str(), session_id.c_str());
             fail_fast(session_id, "unexpected_message_type");
@@ -1033,12 +820,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             TempMediaFiles tmp_files;
             std::vector<std::string> extra_image_paths;
             std::vector<std::string> turn_temp_paths;
-            struct TurnMediaChunkFiles {
-                std::string audio_path;
-                std::string image_path;
-                int index = 0;
-            };
-            std::vector<TurnMediaChunkFiles> media_chunk_files;
             int turn_vision_slices = 0;
 
             // Images: take all images from the last user message
@@ -1050,34 +831,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 }
             }
 
-            for (const auto & chunk : parsed_input.media_chunks) {
-                TurnMediaChunkFiles files;
-                files.index = ++msg_counter;
-                if (!chunk.audio_b64.empty()) {
-                    files.audio_path = TempMediaFiles::write_audio_wav(chunk.audio_b64, session_output_dir, files.index);
-                    if (files.audio_path.empty()) {
-                        for (const auto & path : turn_temp_paths) fs::remove(path);
-                        fail_fast(session_id, "media_chunk_audio_decode_failed");
-                        return;
-                    }
-                    turn_temp_paths.push_back(files.audio_path);
-                }
-                if (!chunk.image_b64.empty()) {
-                    files.image_path = TempMediaFiles::write_image_jpeg(chunk.image_b64, session_output_dir, files.index);
-                    if (files.image_path.empty()) {
-                        for (const auto & path : turn_temp_paths) fs::remove(path);
-                        fail_fast(session_id, "media_chunk_image_decode_failed");
-                        return;
-                    }
-                    turn_temp_paths.push_back(files.image_path);
-                }
-                media_chunk_files.push_back(std::move(files));
-            }
-
-            if (last_user_msg && parsed_input.media_chunks.empty()) {
+            if (last_user_msg) {
                 int input_index = ++msg_counter;
                 for (const auto & img_b64 : last_user_msg->image_b64s) {
-                    std::string ipath = TempMediaFiles::write_image_jpeg(img_b64, session_output_dir, input_index);
+                    std::string ipath = TempMediaFiles::write_image_jpeg(img_b64, temp_dir, input_index);
                     if (!ipath.empty()) {
                         tmp_files.image_path = ipath; // last image wins
                     }
@@ -1085,14 +842,14 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 // Audio: use the first audio from the last user message
                 if (!last_user_msg->audio_b64s.empty()) {
                     tmp_files.audio_path = TempMediaFiles::write_audio_wav(
-                        last_user_msg->audio_b64s[0], session_output_dir, input_index);
+                        last_user_msg->audio_b64s[0], temp_dir, input_index);
                 }
                 for (size_t i = 0; i < last_user_msg->video_b64s.size(); ++i) {
                     const int stack_frames = i < last_user_msg->video_stack_frames.size()
                                            ? last_user_msg->video_stack_frames[i]
                                            : 1;
                     ExtractedVideoMedia video = extract_video_mp4_media(
-                        last_user_msg->video_b64s[i], session_output_dir, ++msg_counter, stack_frames);
+                        last_user_msg->video_b64s[i], temp_dir, ++msg_counter, stack_frames);
                     if (!video.video_path.empty()) {
                         turn_temp_paths.push_back(video.video_path);
                     }
@@ -1124,9 +881,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             std::string prompt = build_turn_based_chatml_body(parsed_msgs, last_user_msg);
 
             turn_vision_slices = (tmp_files.image_path.empty() ? 0 : 1) + (int)extra_image_paths.size();
-            for (const auto & chunk : media_chunk_files) {
-                turn_vision_slices += chunk.image_path.empty() ? 0 : 1;
-            }
             double prefill_ms = 0.0;
             double generate_ms = 0.0;
             int n_past_before_decode = 0;
@@ -1152,38 +906,26 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         return;
                     }
                 }
-                bool prefill_ok = true;
-                if (!media_chunk_files.empty()) {
-                    for (const auto & chunk : media_chunk_files) {
-                        if (!stream_prefill(octx, chunk.audio_path, chunk.image_path,
-                                            chunk.index, parsed_input.max_slice_nums, "")) {
-                            prefill_ok = false;
-                            break;
-                        }
-                    }
-                    if (prefill_ok) {
-                        prefill_ok = stream_prefill(octx, "", "", ++msg_counter,
-                                                    parsed_input.max_slice_nums, prompt);
-                    }
-                } else {
-                    int input_index = msg_counter > 0 ? msg_counter : ++msg_counter;
-                    prefill_ok = stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
-                                                input_index, parsed_input.max_slice_nums, prompt);
-                    for (const auto & image_path : extra_image_paths) {
-                        if (!prefill_ok || !stream_prefill(octx, "", image_path,
-                                                          ++msg_counter, parsed_input.max_slice_nums, "")) {
-                            prefill_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if (!prefill_ok) {
+                int input_index = msg_counter > 0 ? msg_counter : ++msg_counter;
+                if (!stream_prefill(octx, tmp_files.audio_path, tmp_files.image_path,
+                                    input_index, parsed_input.max_slice_nums, prompt)) {
                     octx->use_tts = prev_use_tts;
                     tmp_files.cleanup();
                     for (const auto & path : extra_image_paths) fs::remove(path);
                     for (const auto & path : turn_temp_paths) fs::remove(path);
                     fail_fast(session_id, "prefill_failed");
                     return;
+                }
+                for (const auto & image_path : extra_image_paths) {
+                    if (!stream_prefill(octx, /*aud*/"", image_path,
+                                        ++msg_counter, parsed_input.max_slice_nums, /*text*/"")) {
+                        octx->use_tts = prev_use_tts;
+                        tmp_files.cleanup();
+                        for (const auto & path : extra_image_paths) fs::remove(path);
+                        for (const auto & path : turn_temp_paths) fs::remove(path);
+                        fail_fast(session_id, "video_frame_prefill_failed");
+                        return;
+                    }
                 }
                 octx->use_tts = prev_use_tts;
                 n_past_before_decode = octx->n_past;
@@ -1239,11 +981,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         octx->text_queue.pop_front();
                     }
 
-                    // Only break on done-flag if there's nothing left to
-                    // process.  If frag is non-empty (e.g. "__IS_LISTEN__")
-                    // we must process it below before breaking, otherwise
-                    // the listen_delta event is never sent.
-                    if (frag.empty() && octx->text_done_flag && octx->text_queue.empty()) {
+                    if (octx->text_done_flag && octx->text_queue.empty()) {
                         break;
                     }
                 }
@@ -1261,7 +999,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                                  elapsed_ms(t_request_start), 0,
                                                  turn_vision_slices)));
                         break;
-                    } else if (frag == "__END_OF_TURN__") {
+                    } else if (frag == "__END_OF_TURN__" || frag == "__TURN_IDLE__") {
                         // handled by response.done
                     } else {
                         const std::string text = sanitize_utf8_stream(utf8_pending, frag);
@@ -1344,11 +1082,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                 return;
             }
 
+            TempMediaFiles tmp_files;
             int input_index = ++msg_counter;
             double prefill_ms = 0.0;
             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
-
-            TempMediaFiles tmp_files;
 
             // Write audio to temp WAV
             if (!parsed_input.audio_b64.empty()) {
@@ -1410,7 +1147,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             // Collect full text for response.done
             std::string full_text;
             std::string utf8_pending;
-            bool pending_listen = false;
 
             // Poll text_queue
             while (true) {
@@ -1426,20 +1162,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                         octx->text_queue.pop_front();
                     }
 
-                    // Only break on done-flag if there's nothing left to
-                    // process.  If frag is non-empty (e.g. "__IS_LISTEN__")
-                    // we must process it below before breaking, otherwise
-                    // the listen_delta event is never sent.
-                    if (frag.empty() && octx->text_done_flag && octx->text_queue.empty()) {
+                    if (octx->text_done_flag && octx->text_queue.empty()) {
                         break;
                     }
                 }
 
                 if (!frag.empty()) {
                     if (frag == "__IS_LISTEN__") {
-                        pending_listen = true;
-                        break;
-                    } else if (frag == "__END_OF_TURN__") {
+                        // Model switched to listen
+                        send_event(make_listen_delta(
+                            session_id, response_id,
+                            make_runtime_metrics(octx, prefill_ms,
+                                                 elapsed_ms(t_generate_start),
+                                                 elapsed_ms(t_request_start), 0,
+                                                 turn_vision_slices)));
+                        break; // Done for this input
+                    } else if (frag == "__END_OF_TURN__" || frag == "__TURN_IDLE__") {
                         // Turn ended — will be handled by response.done
                     } else {
                         // Text delta
@@ -1483,33 +1221,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                              turn_vision_slices)));
                 }
             }
-
-            // Wait for TTS / Token2Wav to finish before sending response.done.
-            // Only drain on SPEAK→LISTEN transition (ended_with_listen).
-            // For consecutive SPEAK frames, skip drain entirely — the client's
-            // audio queue handles continuous playback, and skipping drain
-            // eliminates the inter-chunk gap that causes stuttering.
-            if (octx->use_tts && (!full_text.empty() || pending_listen)) {
-                const auto t_drain_start = std::chrono::steady_clock::now();
-                if (!omni_duplex_drain_tts_audio(octx, /*max_wait_ms*/15000, /*idle_ms*/50)) {
-                    LOG_WRN("WS /backend: timed out waiting for TTS audio drain (full-duplex) for session %s\n",
-                            session_id.c_str());
-                }
-                LOG_INF("[prof] ws frame: prefill=%.1fms generate=%.1fms drain=%.1fms total=%.1fms text=%zu\n",
-                        prefill_ms, generate_ms,
-                        elapsed_ms(t_drain_start),
-                        elapsed_ms(t_request_start), full_text.size());
-            }
-
-            if (pending_listen) {
-                send_event(make_listen_delta(
-                    session_id, response_id,
-                    make_runtime_metrics(octx, prefill_ms, generate_ms,
-                                         elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices),
-                    false));
-            }
-
             bool emitted_audio = false;
             {
                 std::lock_guard<std::mutex> lk(audio_state->mtx);
@@ -1534,6 +1245,10 @@ cleanup:
     // Step 4: WS disconnect — cleanup
     // ================================================================
     LOG_INF("WS /backend: session %s disconnected\n", session_id.c_str());
+
+    // Send session.closed (best-effort)
+    std::string close_ev = make_session_closed(session_id, "client_disconnected").dump();
+    ws.send(close_ev);
 
     // On disconnect, stop inference and recycle the shared context (via
     // omni_prepare_for_reuse) rather than freeing it — the model stays loaded

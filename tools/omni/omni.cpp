@@ -4120,6 +4120,11 @@ struct DuplexChunkTimings {
     double llm_decode_ms = 0.0;
     double tts_ms = 0.0;
     double token2wav_ms = 0.0;
+    bool   audio_expected = false;
+    bool   audio_ok = true;
+    bool   vision_expected = false;
+    bool   vision_ok = true;
+    bool   media_error = false;
 };
 
 struct DuplexPrefillPacket {
@@ -10041,7 +10046,11 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         packet->timings.index = req->index;
 
         const bool has_img = !req->img_fname.empty() && ctx_omni->ctx_vision != nullptr;
-        const bool has_aud = !req->aud_fname.empty();
+        const bool has_aud = !req->aud_fname.empty() && ctx_omni->ctx_audio != nullptr;
+        packet->timings.vision_expected = !req->img_fname.empty();
+        packet->timings.audio_expected = !req->aud_fname.empty();
+        packet->timings.vision_ok = !packet->timings.vision_expected;
+        packet->timings.audio_ok = !packet->timings.audio_expected;
 
         auto t_enc_begin = std::chrono::high_resolution_clock::now();
         double enc_queue_wait_ms = std::chrono::duration<double, std::milli>(
@@ -10067,11 +10076,13 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         auto vpm_task = [&]() -> double {
             if (!has_img) return 0.0;
             auto t0 = std::chrono::high_resolution_clock::now();
-            if (!omni_image_embed_make_chunks_with_filename(
+            const bool ok = omni_image_embed_make_chunks_with_filename(
                     ctx_omni->ctx_vision,
                     params->cpuparams.n_threads,
                     req->img_fname,
-                    packet->vision_embed)) {
+                    packet->vision_embed);
+            packet->timings.vision_ok = ok && !packet->vision_embed.empty();
+            if (!packet->timings.vision_ok) {
                 LOG_ERR("Duplex encoder: vision encode failed for %s\n",
                         req->img_fname.c_str());
                 packet->vision_embed.clear();
@@ -10090,10 +10101,15 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
                 packet->audio_embed.resize(audio_embeds->n_pos * hidden_size);
                 std::memcpy(packet->audio_embed.data(), audio_embeds->embed,
                             packet->audio_embed.size() * sizeof(float));
+                packet->timings.audio_ok = true;
                 omni_embed_free(audio_embeds);
             } else {
+                packet->timings.audio_ok = false;
                 LOG_WRN("Duplex encoder: audio encode returned empty for %s\n",
                         req->aud_fname.c_str());
+                if (audio_embeds != nullptr) {
+                    omni_embed_free(audio_embeds);
+                }
             }
             auto t1 = std::chrono::high_resolution_clock::now();
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -10120,6 +10136,9 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
             (vpm_ms + apm_ms) - enc_wall_ms, enc_queue_wait_ms);
         packet->timings.vpm_ms = vpm_ms;
         packet->timings.apm_ms = apm_ms;
+        packet->timings.media_error =
+            (packet->timings.audio_expected && !packet->timings.audio_ok) ||
+            (packet->timings.vision_expected && !packet->timings.vision_ok);
 
         delete req;
 
@@ -10935,6 +10954,11 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
         double timing_vpm = 0.0;
         double timing_apm = 0.0;
         double timing_prefill = 0.0;
+        bool timing_audio_expected = false;
+        bool timing_audio_ok = true;
+        bool timing_vision_expected = false;
+        bool timing_vision_ok = true;
+        bool timing_media_error = false;
         {
             std::lock_guard<std::mutex> lock(ctx_omni->stage_timings_mtx);
             if (have_packet_timings) {
@@ -10942,6 +10966,21 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
                 ctx_omni->last_chunk_timings.vpm_ms = chunk_timings.vpm_ms;
                 ctx_omni->last_chunk_timings.apm_ms = chunk_timings.apm_ms;
                 ctx_omni->last_chunk_timings.llm_prefill_ms = chunk_timings.llm_prefill_ms;
+                ctx_omni->last_chunk_timings.audio_expected = chunk_timings.audio_expected;
+                ctx_omni->last_chunk_timings.audio_ok = chunk_timings.audio_ok;
+                ctx_omni->last_chunk_timings.vision_expected = chunk_timings.vision_expected;
+                ctx_omni->last_chunk_timings.vision_ok = chunk_timings.vision_ok;
+                ctx_omni->last_chunk_timings.media_error = chunk_timings.media_error;
+            } else {
+                ctx_omni->last_chunk_timings.index = 0;
+                ctx_omni->last_chunk_timings.vpm_ms = 0.0;
+                ctx_omni->last_chunk_timings.apm_ms = 0.0;
+                ctx_omni->last_chunk_timings.llm_prefill_ms = 0.0;
+                ctx_omni->last_chunk_timings.audio_expected = false;
+                ctx_omni->last_chunk_timings.audio_ok = true;
+                ctx_omni->last_chunk_timings.vision_expected = false;
+                ctx_omni->last_chunk_timings.vision_ok = true;
+                ctx_omni->last_chunk_timings.media_error = false;
             }
             ctx_omni->last_chunk_timings.llm_decode_ms = decode_ms;
             ctx_omni->last_chunk_timings.valid = true;
@@ -10949,12 +10988,22 @@ static void duplex_llm_thread_func(omni_context * ctx_omni, common_params * para
             timing_vpm = ctx_omni->last_chunk_timings.vpm_ms;
             timing_apm = ctx_omni->last_chunk_timings.apm_ms;
             timing_prefill = ctx_omni->last_chunk_timings.llm_prefill_ms;
+            timing_audio_expected = ctx_omni->last_chunk_timings.audio_expected;
+            timing_audio_ok = ctx_omni->last_chunk_timings.audio_ok;
+            timing_vision_expected = ctx_omni->last_chunk_timings.vision_expected;
+            timing_vision_ok = ctx_omni->last_chunk_timings.vision_ok;
+            timing_media_error = ctx_omni->last_chunk_timings.media_error;
         }
-        char timing_buffer[512];
+        char timing_buffer[768];
         snprintf(timing_buffer, sizeof(timing_buffer),
             "{\"event\":\"chunk\",\"cnt\":%d,\"vpm_ms\":%.3f,\"apm_ms\":%.3f,"
-            "\"llm_prefill_ms\":%.3f,\"cost_llm_ms\":%.3f}",
-            timing_index, timing_vpm, timing_apm, timing_prefill, decode_ms);
+            "\"llm_prefill_ms\":%.3f,\"cost_llm_ms\":%.3f,"
+            "\"audio_expected\":%s,\"audio_ok\":%s,\"vision_expected\":%s,"
+            "\"vision_ok\":%s,\"media_error\":%s}",
+            timing_index, timing_vpm, timing_apm, timing_prefill, decode_ms,
+            timing_audio_expected ? "true" : "false", timing_audio_ok ? "true" : "false",
+            timing_vision_expected ? "true" : "false", timing_vision_ok ? "true" : "false",
+            timing_media_error ? "true" : "false");
         append_stage_timing_jsonl(ctx_omni, timing_buffer);
         decode_req->done.store(true);
         dup->decode_done_cv.notify_all();

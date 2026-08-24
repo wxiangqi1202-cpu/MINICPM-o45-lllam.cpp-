@@ -116,15 +116,11 @@ json make_audio_delta(const std::string & session_id,
 
 json make_listen_delta(const std::string & session_id,
                         const std::string & response_id,
-                        const ProtocolMetrics & metrics,
-                        bool interrupted) {
+                        const ProtocolMetrics & metrics) {
     json ev;
     ev["type"] = "response.output.delta";
     ev["kind"] = "listen";
     ev["session_id"] = session_id;
-    if (interrupted) {
-        ev["interrupted"] = true;
-    }
     if (!response_id.empty()) {
         ev["response_id"] = response_id;
     }
@@ -285,21 +281,11 @@ ParsedSessionInit parse_session_init(const json & msg) {
     // use_tts — session-level TTS toggle (same name as server init /omni_init)
     out.use_tts = json_bool(p, "use_tts", true);
 
-    // voice (reference audio) — supports both nested "voice" object and top-level fields
+    // voice (reference audio)
     if (p.contains("voice") && p.at("voice").is_object()) {
         const json & v = p.at("voice");
         out.ref_audio_b64 = json_str_any(v, {"ref_audio", "ref_audio_base64"});
         out.tts_ref_audio_b64 = json_str_any(v, {"tts_ref_audio", "tts_ref_audio_base64"});
-        if (out.tts_ref_audio_b64.empty() && !out.ref_audio_b64.empty()) {
-            out.tts_ref_audio_b64 = out.ref_audio_b64;
-        }
-    }
-    // Also check top-level ref_audio_base64 (used by audio-duplex-app.js)
-    if (out.ref_audio_b64.empty()) {
-        out.ref_audio_b64 = json_str_any(p, {"ref_audio", "ref_audio_base64"});
-    }
-    if (out.tts_ref_audio_b64.empty()) {
-        out.tts_ref_audio_b64 = json_str_any(p, {"tts_ref_audio", "tts_ref_audio_base64"});
         if (out.tts_ref_audio_b64.empty() && !out.ref_audio_b64.empty()) {
             out.tts_ref_audio_b64 = out.ref_audio_b64;
         }
@@ -359,32 +345,6 @@ ParsedInput parse_input_append(const json & msg) {
     }
     if (in.contains("frames")) {
         append_frames(in.at("frames"));
-    }
-
-    if (in.contains("media_chunks")) {
-        const json & chunks = in.at("media_chunks");
-        if (!chunks.is_array()) {
-            out.error = "media_chunks must be an array";
-            return out;
-        }
-        for (const auto & chunk : chunks) {
-            if (!chunk.is_object()) {
-                out.error = "each media chunk must be an object";
-                return out;
-            }
-            ParsedMediaChunk parsed_chunk;
-            if (chunk.contains("audio")) {
-                parsed_chunk.audio_b64 = extract_audio_b64(chunk.at("audio"));
-            }
-            if (chunk.contains("image")) {
-                parsed_chunk.image_b64 = extract_image_b64(chunk.at("image"));
-            }
-            if (parsed_chunk.audio_b64.empty() && parsed_chunk.image_b64.empty()) {
-                out.error = "media chunk must contain audio or image";
-                return out;
-            }
-            out.media_chunks.push_back(std::move(parsed_chunk));
-        }
     }
 
     // max_slice_nums: int applies to every frame; int[] must match frame count
