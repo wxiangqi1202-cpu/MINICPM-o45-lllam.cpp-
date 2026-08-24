@@ -269,10 +269,6 @@ struct omni_context {
     // 当前轮次是否已结束（用于决策是否允许切换到 listen 状态）
     // Python: self.current_turn_ended
     bool current_turn_ended = true;
-
-    // TURN_EOS 后强制 listen N 帧，给用户说话机会
-    bool force_listen_after_turn = false;
-    int force_listen_after_turn_remaining = 0;
     
     // 打断事件标志
     // break_event: 打断当前生成，但保持会话活跃（用于双工模式的用户打断）
@@ -291,6 +287,17 @@ struct omni_context {
     // 与 ended_with_listen 不同：不在 stream_decode 开头重置，
     // 只由 decode 的实际输出驱动（LISTEN→true, SPEAK→false）
     std::atomic<bool> slide_last_was_listen{true};
+
+    // 🔧 [双工三态] 本帧是否是 IDLE：轮次已经通过 turn_eos 结束、且本帧没有产出
+    // 任何有效 TTS token。这种帧语义上等价于 LISTEN（说完了、在等用户），
+    // 但模型并没有采样出 <|listen|>，所以 ended_with_listen 仍是 false、
+    // 会被当成 SPEAK 上报，污染 speak 轮次划分和端到端延迟统计。
+    //
+    // 判据必须看 chunk_token_ids 是否为空，*不能* 看 response 是否为空：
+    // 存在 "response 被清理成空、但确实产出了 TTS token 并合成了音频" 的帧。
+    //
+    // 每次 duplex decode 开头重置，与 ended_with_listen 同生命周期。
+    std::atomic<bool> duplex_frame_idle{false};
     
     // 🔧 [与 Python 对齐] LLM 生成结束标志
     // 当 LLM 检测到 end token 时设置为 true
@@ -298,14 +305,13 @@ struct omni_context {
     std::atomic<bool> llm_generation_done{false};
     
     // ==================== 双工模式参数 ====================
-    // 每个 chunk 最大生成 token 数（默认 10，实际文本 token 约 8 个，匹配 1 秒 TTS 输出）
-    // 设置为 0 时仍会被双工安全范围约束
-    int max_new_speak_tokens_per_chunk = 10;
+    // 每个 chunk 最大生成 token 数（用于限制单次 speak 长度，便于及时响应打断）
+    // 设置为 0 表示无限制
+    int max_new_speak_tokens_per_chunk = 26;
     
     // listen_prob_scale: 调整 <|listen|> token 的采样概率
     // 1.0: Python 默认
     float listen_prob_scale = 1.0f;
-    float next_decode_listen_prob_scale = -1.0f;
 
     // 会话开局强制 LISTEN 的 chunk 数（与 Python duplex_config.force_listen_count 对齐）
     // 防止 browser 打开 MediaStreamTrack 时的瞬态噪声 + 强 system prompt 组合
@@ -313,11 +319,6 @@ struct omni_context {
     // 每次 update_session_config 时重置 force_listen_used=0。
     int force_listen_count = 3;
     int force_listen_used  = 0;
-
-    int duplex_turn_response_units = 0;
-    int duplex_turn_text_tokens = 0;
-    int duplex_safety_max_response_units = 30;
-    int duplex_safety_max_text_tokens = 256;
 
     // TTS 采样温度（与 Python TTSSamplingParams.temperature 对齐，默认 0.8）
     // 通过 /v1/stream/update_session_config 的 "tts_temperature" 字段透传
@@ -385,6 +386,7 @@ struct omni_context {
     double speak_tts_ms_acc = 0.0;
     double speak_t2w_ms_acc = 0.0;
     int    speak_timing_index = -1;
+    std::atomic<uint64_t> tts_producer_seq{0};
 
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;

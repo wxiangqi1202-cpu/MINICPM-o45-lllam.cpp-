@@ -367,10 +367,13 @@ int main(int argc, char ** argv) {
     });
 
     // POST /v1/stream/update_session_config
+    // Lightweight: update sampling knobs only. Do NOT clear KV / re-prefill system.
     svr.Post("/v1/stream/update_session_config", [&](const httplib::Request & req, httplib::Response & res) {
         json data = json::parse(req.body);
         int media_type = data.value("media_type", -1);
 
+        float listen_prob_scale = -1.0f;
+        int force_listen_count = -1;
         {
             std::lock_guard<std::mutex> lock(state.octx_mutex);
             if (state.octx == nullptr) {
@@ -380,9 +383,34 @@ int main(int argc, char ** argv) {
             if (media_type > 0) {
                 state.octx->media_type = media_type;
             }
+            if (data.contains("listen_prob_scale") && data.at("listen_prob_scale").is_number()) {
+                state.octx->listen_prob_scale = data.at("listen_prob_scale").get<float>();
+            }
+            if (data.contains("force_listen_count") && data.at("force_listen_count").is_number_integer()) {
+                state.octx->force_listen_count = data.at("force_listen_count").get<int>();
+                state.octx->force_listen_used = 0;
+            }
+            if (data.contains("max_new_speak_tokens_per_chunk") && data.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
+                state.octx->max_new_speak_tokens_per_chunk = data.at("max_new_speak_tokens_per_chunk").get<int>();
+            }
+            if (data.contains("tts_temperature") && data.at("tts_temperature").is_number()) {
+                state.octx->tts_temperature = data.at("tts_temperature").get<float>();
+            }
+            if (data.contains("temperature") && data.at("temperature").is_number()) {
+                params.sampling.temp = data.at("temperature").get<float>();
+            }
+            listen_prob_scale = state.octx->listen_prob_scale;
+            force_listen_count = state.octx->force_listen_count;
         }
 
-        res_ok(res, {{"success", true}});
+        LOG_INF("update_session_config: listen_prob_scale=%.3f force_listen_count=%d (no KV reset)\n",
+                listen_prob_scale, force_listen_count);
+
+        res_ok(res, {
+            {"success", true},
+            {"listen_prob_scale", listen_prob_scale},
+            {"force_listen_count", force_listen_count},
+        });
     });
 
     //

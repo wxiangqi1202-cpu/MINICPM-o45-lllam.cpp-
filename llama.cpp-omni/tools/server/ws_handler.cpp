@@ -311,7 +311,6 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->break_event.store(false);
     octx->current_turn_ended = true;  // [对齐 Python] 初始为 true（等待用户说话，不强制模型说）
     octx->listen_prob_scale = 1.0f;
-    octx->next_decode_listen_prob_scale = -1.0f;
     octx->llm_generation_done = false;
     octx->need_speek = false;
     octx->speek_done = true;
@@ -335,10 +334,6 @@ static void reset_octx_for_session(omni_context * octx, const ParsedSessionInit 
     octx->total_unit_fallbacks = 0;
     octx->current_turn_id = 0;
     octx->force_listen_used = 0;
-    octx->force_listen_after_turn_remaining = 0;
-    octx->duplex_turn_response_units = 0;
-    octx->duplex_turn_text_tokens = 0;
-    
 
     octx->tts_all_generated_tokens.clear();
     octx->tts_token_buffer.clear();
@@ -401,16 +396,9 @@ static void apply_session_config(common_params & params, omni_context * octx, co
     if (init.config.contains("force_listen_count") && init.config.at("force_listen_count").is_number_integer()) {
         octx->force_listen_count = init.config.at("force_listen_count").get<int>();
         octx->force_listen_used = 0;
-        octx->force_listen_after_turn_remaining = 0;
     }
     if (init.config.contains("max_new_speak_tokens_per_chunk") && init.config.at("max_new_speak_tokens_per_chunk").is_number_integer()) {
         octx->max_new_speak_tokens_per_chunk = init.config.at("max_new_speak_tokens_per_chunk").get<int>();
-    }
-    if (init.config.contains("safety_max_response_units") && init.config.at("safety_max_response_units").is_number_integer()) {
-        octx->duplex_safety_max_response_units = std::max(1, init.config.at("safety_max_response_units").get<int>());
-    }
-    if (init.config.contains("safety_max_text_tokens") && init.config.at("safety_max_text_tokens").is_number_integer()) {
-        octx->duplex_safety_max_text_tokens = std::max(1, init.config.at("safety_max_text_tokens").get<int>());
     }
     if (init.config.contains("tts_temperature") && init.config.at("tts_temperature").is_number()) {
         octx->tts_temperature = init.config.at("tts_temperature").get<float>();
@@ -976,54 +964,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
     // ================================================================
     std::string raw;
     int response_seq = 0;
-    DuplexSpeechGate speech_gate;
-    float reply_listen_prob_scale = 0.0f;
-    if (parsed_init.config.is_object()) {
-        if (parsed_init.config.contains("vad_rms_threshold")
-            && parsed_init.config.at("vad_rms_threshold").is_number()) {
-            speech_gate.start_rms = std::max(
-                0.0005f, parsed_init.config.at("vad_rms_threshold").get<float>());
-        }
-        if (parsed_init.config.contains("vad_continue_rms_threshold")
-            && parsed_init.config.at("vad_continue_rms_threshold").is_number()) {
-            speech_gate.continue_rms = std::max(
-                0.0005f, parsed_init.config.at("vad_continue_rms_threshold").get<float>());
-        }
-        if (parsed_init.config.contains("vad_end_silence_chunks")
-            && parsed_init.config.at("vad_end_silence_chunks").is_number_integer()) {
-            speech_gate.end_silence_chunks = std::max(
-                1, parsed_init.config.at("vad_end_silence_chunks").get<int>());
-        }
-        if (parsed_init.config.contains("barge_in_rms_threshold")
-            && parsed_init.config.at("barge_in_rms_threshold").is_number()) {
-            speech_gate.barge_in_rms = std::max(
-                0.001f, parsed_init.config.at("barge_in_rms_threshold").get<float>());
-        }
-        if (parsed_init.config.contains("barge_in_sustain_rms_threshold")
-            && parsed_init.config.at("barge_in_sustain_rms_threshold").is_number()) {
-            speech_gate.barge_in_sustain_rms = std::max(
-                0.001f, parsed_init.config.at("barge_in_sustain_rms_threshold").get<float>());
-        }
-        if (parsed_init.config.contains("barge_in_required_chunks")
-            && parsed_init.config.at("barge_in_required_chunks").is_number_integer()) {
-            speech_gate.barge_in_required_chunks = std::max(
-                1, parsed_init.config.at("barge_in_required_chunks").get<int>());
-        }
-        if (parsed_init.config.contains("reply_listen_prob_scale")
-            && parsed_init.config.at("reply_listen_prob_scale").is_number()) {
-            reply_listen_prob_scale = std::clamp(
-                parsed_init.config.at("reply_listen_prob_scale").get<float>(), 0.0f, 1.0f);
-        }
-    }
-    speech_gate.continue_rms = std::min(speech_gate.continue_rms, speech_gate.start_rms);
-    if (parsed_init.mode == "full_duplex") {
-        octx->force_listen_used = octx->force_listen_count;
-        LOG_INF("WS /backend: speech gate enabled, start_rms=%.4f continue_rms=%.4f silence_chunks=%d reply_listen_scale=%.2f barge_in=%.4f/%.4f x%d\n",
-                speech_gate.start_rms, speech_gate.continue_rms,
-                speech_gate.end_silence_chunks, reply_listen_prob_scale,
-                speech_gate.barge_in_rms, speech_gate.barge_in_sustain_rms,
-                speech_gate.barge_in_required_chunks);
-    }
 
     while (true) {
         read_result = ws.read(raw);
@@ -1407,33 +1347,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             int input_index = ++msg_counter;
             double prefill_ms = 0.0;
             int turn_vision_slices = parsed_input.video_frames_b64.empty() ? 0 : 1;
-            const std::vector<float> input_pcm = b64_to_float32_pcm(parsed_input.audio_b64);
-            const DuplexSpeechGate::Observation speech = speech_gate.observe(input_pcm);
-            const bool model_turn_ended = octx->current_turn_ended;
-            const bool automatic_barge_in = speech_gate.should_interrupt(speech, model_turn_ended);
-            const bool interrupt_requested = parsed_input.force_listen || automatic_barge_in;
-            octx->next_decode_listen_prob_scale = -1.0f;
-            const bool vad_allows_decode = speech_gate.allow_decode(
-                speech, model_turn_ended, interrupt_requested);
-
-            if (automatic_barge_in) {
-                LOG_INF("[VAD] automatic barge-in rms=%.5f peak=%.5f\n", speech.rms, speech.peak);
-            }
-
-            if (model_turn_ended) {
-                LOG_INF("[VAD] rms=%.5f peak=%.5f threshold=%.5f speech=%d seen=%d allow_decode=%d\n",
-                        speech.rms, speech.peak, speech.threshold, (int)speech.speech,
-                        (int)speech_gate.user_speech_seen, (int)vad_allows_decode);
-            }
-
-            if (model_turn_ended && !speech.speech && !vad_allows_decode) {
-                send_event(make_listen_delta(
-                    session_id, response_id,
-                    make_runtime_metrics(octx, 0.0, 0.0,
-                                         elapsed_ms(t_request_start), 0,
-                                         turn_vision_slices)));
-                continue;
-            }
 
             TempMediaFiles tmp_files;
 
@@ -1467,11 +1380,15 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             tmp_files.audio_path.clear();
             tmp_files.image_path.clear();
 
-            if (model_turn_ended && vad_allows_decode) {
-                octx->next_decode_listen_prob_scale = reply_listen_prob_scale;
-            }
-            if (!vad_allows_decode) {
-                octx->force_listen_after_turn_remaining = 1;
+            // force_listen: caller forces this step to LISTEN — skip decoding
+            // and immediately report a listen delta, then wait for next input.
+            if (parsed_input.force_listen) {
+                send_event(make_listen_delta(
+                    session_id, response_id,
+                    make_runtime_metrics(octx, prefill_ms, 0.0,
+                                         elapsed_ms(t_request_start), 0,
+                                         turn_vision_slices)));
+                continue;
             }
 
             // Decode: start background thread, poll text_queue on this thread
@@ -1553,10 +1470,6 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
             if (decode_thread.joinable()) {
                 decode_thread.join();
             }
-            if (interrupt_requested && pending_listen) {
-                LOG_INF("WS /backend: interrupting active SPEAK for session %s\n", session_id.c_str());
-                omni_duplex_interrupt_output(octx);
-            }
             double generate_ms = elapsed_ms(t_generate_start);
             {
                 const std::string text = sanitize_utf8_stream(utf8_pending, "", true);
@@ -1594,7 +1507,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                     make_runtime_metrics(octx, prefill_ms, generate_ms,
                                          elapsed_ms(t_request_start), 0,
                                          turn_vision_slices),
-                    interrupt_requested));
+                    false));
             }
 
             bool emitted_audio = false;

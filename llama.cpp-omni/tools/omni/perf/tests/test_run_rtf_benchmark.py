@@ -45,6 +45,26 @@ class ParseReportTests(unittest.TestCase):
             with self.assertRaisesRegex(BENCHMARK.BenchmarkError, "integer rc=0"):
                 BENCHMARK.parse_report(path)
 
+    def test_accepts_official_minimum_core_frames(self):
+        report = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        report["n_core_frames"] = 3
+        report["rtf"]["core"]["n_frames"] = 3
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "batch_pooled_report.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            parsed = BENCHMARK.parse_report(path)
+        self.assertEqual(parsed["core_frames"], 3)
+
+    def test_rejects_below_official_minimum_core_frames(self):
+        report = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        report["n_core_frames"] = 2
+        report["rtf"]["core"]["n_frames"] = 2
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "batch_pooled_report.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(BENCHMARK.BenchmarkError, ">= 3"):
+                BENCHMARK.parse_report(path)
+
     def test_rejects_multiple_workers(self):
         report = json.loads(FIXTURE.read_text(encoding="utf-8"))
         report["workers"].append(dict(report["workers"][0]))

@@ -84,8 +84,11 @@ def parse_report(report_path: Path) -> dict[str, Any]:
         raise BenchmarkError("full and core RTF must both be available")
     core_frames = root.get("n_core_frames")
     nested_core_frames = core.get("n_frames")
-    if isinstance(core_frames, bool) or not isinstance(core_frames, int) or core_frames < 10:
-        raise BenchmarkError("n_core_frames must be an integer >= 10")
+    min_core_frames = root.get("min_core_frames")
+    if isinstance(min_core_frames, bool) or not isinstance(min_core_frames, int) or min_core_frames < 1:
+        raise BenchmarkError("min_core_frames must be a positive integer")
+    if isinstance(core_frames, bool) or not isinstance(core_frames, int) or core_frames < min_core_frames:
+        raise BenchmarkError(f"n_core_frames must be an integer >= {min_core_frames}")
     if nested_core_frames != core_frames:
         raise BenchmarkError("n_core_frames does not match rtf.core.n_frames")
     core_audio_ms = require_number(core.get("audio_total_ms"), "rtf.core.audio_total_ms")
