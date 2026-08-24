@@ -225,6 +225,10 @@ class Qwen3Model(Qwen2Model):
                             "<|im_start|>assistant\n<think>\n\n</think>\n\n"
             }])
 
+        # DFlash: if config has block_size (DSpark-style), fc.weight is preserved
+        # but n_deepstack_layers is NOT set here — fc projection is handled in C++ qwen3.cpp
+        # when the model detects dflash_fc.weight tensor presence
+
     def _get_cls_out_tensor(self, data_torch: Tensor) -> Tensor:
         # extract "yes" and "no" tokens from the output lm_head tensor
         false_row = data_torch[self.token_false_id]

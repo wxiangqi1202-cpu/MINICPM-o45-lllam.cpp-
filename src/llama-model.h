@@ -519,6 +519,7 @@ struct llama_model {
     llm_arch arch = LLM_ARCH_UNKNOWN;
 
     std::string name = "n/a";
+    bool no_logits = false;
 
     llama_hparams hparams = {};
     llama_vocab   vocab;
@@ -549,6 +550,9 @@ struct llama_model {
     struct ggml_tensor * cls_out   = nullptr;
     struct ggml_tensor * cls_out_b = nullptr;
     struct ggml_tensor * cls_norm  = nullptr;
+
+    // DFlash speculative decoding: fc projection (hidden_state -> embd)
+    struct ggml_tensor * dflash_fc = nullptr;
 
     struct ggml_tensor * conv1d   = nullptr;
     struct ggml_tensor * conv1d_b = nullptr;

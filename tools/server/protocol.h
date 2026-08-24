@@ -56,7 +56,8 @@ json make_audio_delta(const std::string & session_id,
 // response.output.delta kind=listen — model switches to listen
 json make_listen_delta(const std::string & session_id,
                        const std::string & response_id = "",
-                       const ProtocolMetrics & metrics = {});
+                       const ProtocolMetrics & metrics = {},
+                       bool interrupted = false);
 
 // response.done — semantic response complete
 // full_text: complete generated text (accumulated from deltas)
@@ -96,6 +97,11 @@ struct ParsedSessionInit {
     json config;
 };
 
+struct ParsedMediaChunk {
+    std::string audio_b64;
+    std::string image_b64;
+};
+
 struct ParsedInput {
     bool ok = false;
     std::string error;
@@ -113,6 +119,7 @@ struct ParsedInput {
     bool omni_mode = false;               // pass-through hints (§4.2)
     bool use_tts_template = false;        // emit speech for this turn (use_tts_template OR tts.enabled)
     bool enable_thinking = false;
+    std::vector<ParsedMediaChunk> media_chunks;
     // messages[] — currently passed as raw json for backend to interpret
     json messages;
     std::string tts_ref_audio_b64;

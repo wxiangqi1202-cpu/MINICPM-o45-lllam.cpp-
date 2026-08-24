@@ -21,6 +21,9 @@
  */
 
 #include "ggml-cann.h"
+#include <algorithm>
+#include <chrono>
+#include <map>
 
 #include "ggml-backend-impl.h"
 #include "ggml-cann/aclnn_ops.h"
@@ -72,6 +75,77 @@
 
 // Thread-local variable to record the current device of this thread.
 thread_local int g_current_cann_device = -1;
+
+enum class cann_profile_level {
+    off,
+    summary,
+    verbose,
+};
+
+static cann_profile_level get_cann_profile_level() {
+    static const cann_profile_level level = []() {
+        const char * value = std::getenv("GGML_CANN_PROFILE");
+        if (value == nullptr) {
+            return cann_profile_level::off;
+        }
+        std::string normalized(value);
+        std::transform(normalized.begin(), normalized.end(), normalized.begin(), ::tolower);
+        if (normalized == "verbose") {
+            return cann_profile_level::verbose;
+        }
+        if (normalized == "summary") {
+            return cann_profile_level::summary;
+        }
+        return cann_profile_level::off;
+    }();
+    return level;
+}
+
+static bool cann_profile_enabled() {
+    return get_cann_profile_level() != cann_profile_level::off;
+}
+
+static bool cann_profile_verbose() {
+    return get_cann_profile_level() == cann_profile_level::verbose;
+}
+
+// [MEMCPY_PROF] 追踪 aclrtMemcpy 调用来源
+struct MemcpyProf {
+    std::atomic<int> h2d_count{0};
+    std::atomic<int> d2h_count{0};
+    std::atomic<int> d2d_count{0};
+    std::atomic<long long> h2d_bytes{0};
+    std::atomic<long long> d2h_bytes{0};
+    std::atomic<long long> d2d_bytes{0};
+    std::atomic<int> call_count{0};
+    std::mutex mutex;
+    int skip_count = 10;
+    int collect_count = 20;
+    void record(int dir, size_t size) {
+        if (!cann_profile_enabled()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        int c = call_count.fetch_add(1);
+        if (c < skip_count || c >= skip_count + collect_count) return;
+        switch (dir) {
+            case 1: h2d_count++; h2d_bytes += size; break;
+            case 2: d2h_count++; d2h_bytes += size; break;
+            case 3: d2d_count++; d2d_bytes += size; break;
+        }
+        if (c + 1 == skip_count + collect_count) {
+            fprintf(stderr, "\n[MEMCPY_PROF] ===== memcpy stats (calls %d-%d) =====\n", skip_count, skip_count + collect_count - 1);
+            fprintf(stderr, "[MEMCPY_PROF] H2D: count=%d total=%.1fMB avg=%.1fKB\n",
+                    h2d_count.load(), h2d_bytes.load()/1048576.0, h2d_count.load() > 0 ? h2d_bytes.load()/1024.0/h2d_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] D2H: count=%d total=%.1fMB avg=%.1fKB\n",
+                    d2h_count.load(), d2h_bytes.load()/1048576.0, d2h_count.load() > 0 ? d2h_bytes.load()/1024.0/d2h_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] D2D: count=%d total=%.1fMB avg=%.1fKB\n",
+                    d2d_count.load(), d2d_bytes.load()/1048576.0, d2d_count.load() > 0 ? d2d_bytes.load()/1024.0/d2d_count.load() : 0);
+            fprintf(stderr, "[MEMCPY_PROF] ===== end =====\n\n");
+        }
+    }
+};
+static MemcpyProf g_memcpy_prof;
 
 /**
  * @brief Set the CANN device to be used.
@@ -1273,12 +1347,24 @@ static void weight_format_to_nz(ggml_tensor * tensor, int device) {
  * @param offset Offset in the source data from where to start copying.
  * @param size Size of the data to be copied, in bytes.
  */
+// [崩溃诊断] ACL graph 捕获期间的 memcpy 定位：捕获模式下禁 host->device memcpy，
+// 若捕获期间有 set_tensor 被调用会崩溃。该计数器标记捕获区间。
+static thread_local int g_cann_capture_depth = 0;
+
 static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *         tensor,
                                                 const void *          data,
                                                 size_t                offset,
                                                 size_t                size) {
     ggml_backend_cann_buffer_context * ctx = (ggml_backend_cann_buffer_context *) buffer->context;
+
+    if (g_cann_capture_depth > 0) {
+        // [崩溃诊断] 捕获期间被 set_tensor：这是崩溃的直接原因，打印 tensor 信息定位
+        GGML_LOG_ERROR("[CAPTURE_SET] capture-mode set_tensor! tensor=%s op=%s ne=[%lld %lld %lld %lld] size=%zu offset=%zu\n",
+                       tensor->name ? tensor->name : "?", ggml_op_name(tensor->op),
+                       (long long)tensor->ne[0], (long long)tensor->ne[1],
+                       (long long)tensor->ne[2], (long long)tensor->ne[3], size, offset);
+    }
 
     ggml_cann_set_device(ctx->device);
 
@@ -1292,6 +1378,7 @@ static void ggml_backend_cann_buffer_set_tensor(ggml_backend_buffer_t buffer,
     // Plain tensor (not quantized, not NZ): direct copy, no tracking needed
     if (!is_quantized && !is_nz) {
         ACL_CHECK(aclrtMemcpy((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE));
+        g_memcpy_prof.record(1, size);  // H2D
         return;
     }
 
@@ -1374,9 +1461,11 @@ static void ggml_backend_cann_buffer_get_tensor(ggml_backend_buffer_t buffer,
 
     if (!need_transform(tensor->type)) {
         ACL_CHECK(aclrtMemcpy(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
+        g_memcpy_prof.record(2, size);  // D2H
     } else {
         void * transform_buffer = malloc(size);
         ACL_CHECK(aclrtMemcpy(transform_buffer, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST));
+        g_memcpy_prof.record(2, size);  // D2H
         ggml_backend_cann_transform_back(tensor, transform_buffer, data);
         free(transform_buffer);
     }
@@ -1701,13 +1790,6 @@ static void * ggml_cann_host_malloc(size_t size) {
     }
 
     void *   hostPtr = nullptr;
-    // aclrtMallocHost requires a thread-local ACL context; threads that have
-    // not touched a device yet (e.g. the token2wav worker thread) would fail
-    // here and silently lose pinned memory. Bind the primary device first.
-    int32_t current_device = -1;
-    if (aclrtGetDevice(&current_device) != ACL_SUCCESS) {
-        ggml_cann_set_device(0);
-    }
     aclError err     = aclrtMallocHost((void **) &hostPtr, size);
     if (err != ACL_SUCCESS) {
         GGML_LOG_WARN("%s: failed to allocate %.2f MiB of pinned memory: %s\n", __func__, size / 1024.0 / 1024.0,
@@ -1930,10 +2012,12 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
             break;
         case GGML_OP_SQR:
             {
-                struct ggml_tensor * src1_prev = dst->src[1];
-                dst->src[1] = dst->src[0];
-                ggml_cann_binary_op<aclnn_mul>(ctx, dst);
-                dst->src[1] = src1_prev;
+                // SQR = x * x. 用 aclnn_mul(src0, src0, dst) 实现,
+                // 不碰 dst->src[1] (TTS 模型图的 SQR 节点 src[1] 可能已被占用).
+                auto sqr_lambda = [](ggml_backend_cann_context & ctx, aclTensor * acl_src, aclTensor * acl_dst) {
+                    aclnn_mul(ctx, acl_src, acl_src, acl_dst);
+                };
+                ggml_cann_op_unary(sqr_lambda, ctx, dst);
             }
             break;
         case GGML_OP_SQRT:
@@ -1992,6 +2076,9 @@ static bool ggml_cann_compute_forward(ggml_backend_cann_context & ctx, struct gg
             break;
         case GGML_OP_CONV_TRANSPOSE_1D:
             ggml_cann_conv_transpose_1d(ctx, dst);
+            break;
+        case GGML_OP_CONV_2D:
+            ggml_cann_conv_2d(ctx, dst);
             break;
         case GGML_OP_LOG:
             GGML_CANN_CALL_OP_UNARY(Log);
@@ -2094,12 +2181,9 @@ static void ggml_backend_cann_set_tensor_async(ggml_backend_t backend,
     GGML_ASSERT(buf->buft == ggml_backend_cann_buffer_type(cann_ctx->device) && "unsupported buffer type");
     GGML_ASSERT(!ggml_is_quantized(tensor->type));
 
-    // Bind the calling thread to the device: worker threads (e.g. the
-    // token2wav thread) may reach here as their first CANN call, and
-    // aclrtMemcpyAsync requires a thread-local ACL context.
-    ggml_cann_set_device(cann_ctx->device);
     ACL_CHECK(aclrtMemcpyAsync((char *) tensor->data + offset, size, data, size, ACL_MEMCPY_HOST_TO_DEVICE,
                                cann_ctx->stream()));
+    g_memcpy_prof.record(1, size);  // H2D
 }
 
 /**
@@ -2124,10 +2208,9 @@ static void ggml_backend_cann_get_tensor_async(ggml_backend_t      backend,
     GGML_ASSERT(buf->buft == ggml_backend_cann_buffer_type(cann_ctx->device) && "unsupported buffer type");
     GGML_ASSERT(!ggml_is_quantized(tensor->type));
 
-    // Same as set_tensor_async: ensure this thread has an ACL context.
-    ggml_cann_set_device(cann_ctx->device);
     ACL_CHECK(aclrtMemcpyAsync(data, size, (char *) tensor->data + offset, size, ACL_MEMCPY_DEVICE_TO_HOST,
                                cann_ctx->stream()));
+    g_memcpy_prof.record(2, size);  // D2H
 }
 
 /**
@@ -2277,6 +2360,11 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                                             bool                        cann_graph_capture_required) {
 #ifdef USE_ACL_GRAPH
     if (use_cann_graph && cann_graph_capture_required) {  // Begin CANN graph capture
+        // [崩溃修复] 捕获模式禁止 host->device memcpy / device malloc。
+        // 必须先同步 stream，确保所有在途的异步 memcpy 已完成，stream 干净后才能进入捕获。
+        // 类似 CUDA 的 cudaStreamSynchronize before cudaStreamBeginCapture。
+        ACL_CHECK(aclrtSynchronizeStream(cann_ctx->stream()));
+        g_cann_capture_depth++;
         ACL_CHECK(aclmdlRICaptureBegin(cann_ctx->stream(), ACL_MODEL_RI_CAPTURE_MODE_GLOBAL));
     }
 #endif  // USE_ACL_GRAPH
@@ -2285,11 +2373,32 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     static bool opt_fusion = parse_bool(get_env_as_lowercase("GGML_CANN_OPERATOR_FUSION").value_or(""));
 
     if (!use_cann_graph || cann_graph_capture_required) {
+        // [OP_TYPE_PROF] 按算子类型累计耗时
+        // 热启动模式：跳过前 100 次（warmup），采集 100-200 次（热启动）
+        struct OpTiming { double total_ms = 0; int count = 0; };
+        static thread_local std::map<ggml_op, OpTiming> op_timings;
+        static thread_local int prof_call_count = 0;
+        static int prof_skip = 10;  // 跳过前 10 次（warmup）
+        static int prof_collect = 20;  // 采集 20 次
+        const bool profile_enabled = cann_profile_enabled();
+        bool do_prof = profile_enabled && prof_call_count >= prof_skip && prof_call_count < prof_skip + prof_collect;
+        if (profile_enabled) {
+            prof_call_count++;
+        }
+
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
-                    ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                    if (do_prof) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                        auto t1 = std::chrono::steady_clock::now();
+                        op_timings[GGML_OP_RMS_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        op_timings[GGML_OP_RMS_NORM].count++;
+                    } else {
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                    }
                     i++;
                     continue;
                 }
@@ -2304,11 +2413,46 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                 continue;
             }
 
-            bool ok = ggml_cann_compute_forward(*cann_ctx, node);
-            if (!ok) {
-                GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+            if (do_prof) {
+                auto t0 = std::chrono::steady_clock::now();
+                bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+                auto t1 = std::chrono::steady_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                op_timings[node->op].total_ms += ms;
+                op_timings[node->op].count++;
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                }
+                GGML_ASSERT(ok);
+            } else {
+                bool ok = ggml_cann_compute_forward(*cann_ctx, node);
+                if (!ok) {
+                    GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                }
+                GGML_ASSERT(ok);
             }
-            GGML_ASSERT(ok);
+        }
+
+        // [OP_TYPE_PROF] 打印结果（热启动采集结束后）
+        if (profile_enabled && prof_call_count == prof_skip + prof_collect) {
+            std::vector<std::pair<ggml_op, OpTiming>> sorted(op_timings.begin(), op_timings.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto & a, const auto & b) {
+                return a.second.total_ms > b.second.total_ms;
+            });
+            std::fprintf(stderr, "\n[OP_TYPE_PROF] ===== per-op-type timing (hot-start, calls %d-%d) =====\n",
+                         prof_skip, prof_skip + prof_collect - 1);
+            double grand_total = 0;
+            int grand_count = 0;
+            for (auto & [op, t] : sorted) {
+                double avg = t.count > 0 ? t.total_ms / t.count : 0;
+                std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms avg=%6.2fms\n",
+                             ggml_op_name(op), t.count, t.total_ms, avg);
+                grand_total += t.total_ms;
+                grand_count += t.count;
+            }
+            std::fprintf(stderr, "[OP_TYPE_PROF] %-20s count=%4d total=%8.1fms\n",
+                         "GRAND TOTAL", grand_count, grand_total);
+            std::fprintf(stderr, "[OP_TYPE_PROF] ===== end =====\n\n");
         }
     }
 
@@ -2319,10 +2463,38 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
 
         if (cann_graph_capture_required) {  // End CANN graph capture
             ACL_CHECK(aclmdlRICaptureEnd(cann_ctx->stream(), &matched_graph->graph));
+            g_cann_capture_depth--;
         }
 
-        // Execute CANN graph
-        ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+        // [GRAPH_PROF] CANN graph 执行计时（热启动）
+        static thread_local int g_graph_prof_count = 0;
+        static thread_local double g_graph_prof_total_ms = 0.0;
+        static int g_graph_prof_skip = 10;
+        static int g_graph_prof_collect = 50;
+        const bool graph_profile_enabled = cann_profile_enabled();
+        bool do_graph_prof = graph_profile_enabled && g_graph_prof_count >= g_graph_prof_skip &&
+                             g_graph_prof_count < g_graph_prof_skip + g_graph_prof_collect;
+        if (graph_profile_enabled) {
+            g_graph_prof_count++;
+        }
+
+        if (do_graph_prof) {
+            auto t0 = std::chrono::steady_clock::now();
+            ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+            ACL_CHECK(aclrtSynchronizeStream(cann_ctx->stream()));
+            auto t1 = std::chrono::steady_clock::now();
+            g_graph_prof_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        } else {
+            ACL_CHECK(aclmdlRIExecuteAsync(matched_graph->graph, cann_ctx->stream()));
+        }
+
+        if (graph_profile_enabled && g_graph_prof_count == g_graph_prof_skip + g_graph_prof_collect) {
+            fprintf(stderr, "\n[GRAPH_PROF] ===== CANN graph execution timing (hot-start, calls %d-%d) =====\n",
+                    g_graph_prof_skip, g_graph_prof_skip + g_graph_prof_collect - 1);
+            fprintf(stderr, "[GRAPH_PROF] graph_exec: count=%d total=%.1fms avg=%.2fms\n",
+                    g_graph_prof_collect, g_graph_prof_total_ms, g_graph_prof_total_ms / g_graph_prof_collect);
+            fprintf(stderr, "[GRAPH_PROF] ===== end =====\n\n");
+        }
     }
 #endif  // USE_ACL_GRAPH
 }
@@ -2373,6 +2545,24 @@ static enum ggml_status ggml_backend_cann_graph_compute(ggml_backend_t backend, 
     if (use_cann_graph) {
         // If no matching graph is found, the graph needs to be recaptured.
         graph_capture_required = !cann_ctx->graph_lru_cache.find_and_move_to_front(cgraph);
+
+        // [TTS_GRAPH_PROF] 打印 TTS graph cache 状态
+        if (cann_profile_verbose()) {
+            static std::atomic<int> graph_prof_count{0};
+            const int profile_index = graph_prof_count.fetch_add(1);
+            if (profile_index < 10) {
+                bool has_fa = false;
+                int n_nodes = cgraph->n_nodes;
+                for (int i = 0; i < n_nodes && !has_fa; i++) {
+                    if (cgraph->nodes[i]->op == GGML_OP_FLASH_ATTN_EXT) has_fa = true;
+                }
+                std::fprintf(stderr, "[TTS_GRAPH_PROF] #%d n_nodes=%d capture=%s flash_attn=%s cache_size=%zu\n",
+                             profile_index, n_nodes,
+                             graph_capture_required ? "YES(cold)" : "NO(replay)",
+                             has_fa ? "YES" : "NO",
+                             cann_ctx->graph_lru_cache.cache_list.size());
+            }
+        }
 
         if (graph_capture_required) {
             // If no matching graph is found, add a new ACL graph.
@@ -2656,11 +2846,12 @@ static bool ggml_backend_cann_supports_op(ggml_backend_dev_t dev, const ggml_ten
                 }
             }
         case GGML_OP_CONV_TRANSPOSE_1D:
+        case GGML_OP_CONV_2D:
             return true;
         case GGML_OP_SCALE:
             float bias;
             memcpy(&bias, (const float *) (op->op_params) + 1, sizeof(float));
-            return bias == 0.0f;  // TODO: support bias != 0.0f
+            return true;  // [NPU 优化] 支持 bias≠0（Muls + Adds）
         case GGML_OP_SOFT_MAX:
             // TODO: support attention sinks [TAG_ATTN_SINKS]
             if (op->src[2]) {

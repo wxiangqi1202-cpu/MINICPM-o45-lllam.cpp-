@@ -12,7 +12,6 @@
 #include <chrono>
 #include <functional>
 #include <atomic>
-#include <cstdint>
 
 // Windows compatibility: pid_t is not defined on MSVC
 #ifdef _WIN32
@@ -78,12 +77,6 @@ struct T2WOut {
     bool is_final = false;  // Whether this is the final chunk (turn end)
     bool is_chunk_end = false;  // Whether this is the end of a TTS chunk (flush buffer, but not final)
     int round_idx = -1;  // 🔧 [修复目录同步] 轮次索引，由 TTS 线程设置，T2W 线程使用此值确定输出目录
-    int src_cnt = -1;  // Duplex source frame; immutable across the async pipeline
-    int turn_id = -1;
-    uint64_t producer_seq = 0;
-    int generated_audio_tokens = 0;
-    bool generation_ok = false;
-    uint64_t enqueue_seq = 0;
     std::chrono::steady_clock::time_point enqueue_time = std::chrono::steady_clock::now();
 };
 
@@ -94,6 +87,7 @@ struct T2WThreadInfo {
     std::condition_variable cv;
     std::chrono::steady_clock::time_point start;
     std::chrono::steady_clock::time_point end;
+    std::atomic<bool> processing{false};  // true while T2W is processing dequeued items
 
     T2WThreadInfo(int maxQueueSize) : MAX_QUEUE_SIZE(maxQueueSize) {}
 };
@@ -378,8 +372,6 @@ struct omni_context {
     bool text_streaming = false;
     bool text_done_flag = false;
 
-    // Last completed duplex chunk stage timings (set by llm_thread after decode).
-    // Protected by stage_timings_mtx; read by HTTP SSE after text_done.
     std::mutex stage_timings_mtx;
     struct {
         int    index = 0;
@@ -389,19 +381,12 @@ struct omni_context {
         double llm_decode_ms = 0.0;
         double tts_ms = 0.0;
         double token2wav_ms = 0.0;
-        bool   audio_expected = false;
-        bool   audio_ok = true;
-        bool   vision_expected = false;
-        bool   vision_ok = true;
-        bool   media_error = false;
         bool   valid = false;
     } last_chunk_timings;
-    // Accumulators for async TTS/t2w of the current SPEAK turn (written by t2w thread).
     double speak_tts_ms_acc = 0.0;
     double speak_t2w_ms_acc = 0.0;
     int    speak_timing_index = -1;
     std::atomic<uint64_t> tts_producer_seq{0};
-    std::atomic<uint64_t> t2w_enqueue_seq{0};
 
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;
@@ -436,6 +421,15 @@ struct omni_context {
     float * head_code_weight = nullptr;  // (768, 6562) - stored as (hidden_size, num_audio_tokens)
     int head_code_hidden_size = 0;  // 768
     int head_code_num_audio_tokens = 0;  // 6562
+
+    // [CANN优化] 预分配的 ggml CPU backend for head_code matmul
+    struct ggml_context * head_code_gctx = nullptr;
+    ggml_backend_t head_code_backend = nullptr;
+    struct ggml_tensor * head_code_t_weight = nullptr;
+    struct ggml_tensor * head_code_t_input = nullptr;
+    struct ggml_tensor * head_code_t_output = nullptr;
+    struct ggml_cgraph * head_code_gf = nullptr;
+    ggml_backend_buffer_t head_code_buf = nullptr;
     
     // TTS condition embeddings (for first audio token re-forward)
     // Used to store the condition embeddings so we can re-forward them for the first audio token
@@ -537,6 +531,8 @@ void omni_free(struct omni_context * ctx_omni);
 // Stop/join inference threads and clear queues so the same context can serve a
 // new session, without tearing down the loaded model (unlike omni_free).
 void omni_prepare_for_reuse(struct omni_context * ctx_omni);
+bool omni_set_token2wav_speaker_embedding(struct omni_context * ctx_omni,
+                                           const std::vector<float> & speaker_embedding);
 
 // ANE/CoreML warmup — call once after omni_init to pre-load models into NPU
 void omni_warmup_ane(struct omni_context * ctx_omni);
@@ -590,11 +586,7 @@ struct OmniDuplexFrameResult {
     int64_t  user_seq = 0;          // 与 OmniDuplexFrame.user_seq 一致
     int64_t  frame_id = -1;         // 内部分配的递增 id（1, 2, 3, ...）
     bool     ok = false;            // false = prefill 或 decode 失败
-    bool     is_speak = false;      // false = LISTEN，true = SPEAK（含 IDLE，见 is_idle）
-    // 轮次已 turn_eos 结束、本帧零 TTS token 产出。此时 is_speak 仍为 true
-    // （模型没采样出 <|listen|>），但语义上等价于 LISTEN，不应计入 speak 轮次
-    // 或端到端延迟统计。真正"在说话"的判据是 is_speak && !is_idle。
-    bool     is_idle = false;
+    bool     is_speak = false;      // false = LISTEN，true = SPEAK
     std::string text;               // 该帧 SPEAK 时生成的文本片段（已剔除控制 token）
     int      n_past_after = 0;      // 帧处理完成时的 ctx_llama n_past（调试用）
     double   ms_prefill_submit = 0; // push_frame → prefill_worker 完成提交（不等编码）
@@ -639,6 +631,8 @@ bool omni_duplex_drain_tts_audio(struct omni_context * ctx_omni,
                                  int max_wait_ms = 120000,
                                  int idle_ms = 3000);
 
+void omni_duplex_interrupt_output(struct omni_context * ctx_omni);
+
 bool stop_speek(struct omni_context * ctx_omni);
 
 bool clean_kvcache(struct omni_context * ctx_omni);
@@ -653,20 +647,19 @@ bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, 
 // - force_no_eos: 是否强制阻止 EOS token 被采样（用于 min_new_tokens 逻辑，与 Python generate_chunk 对齐）
 llama_token sample_tts_token(struct common_sampler * smpl, struct omni_context * ctx_omni, common_params* params, int * n_past_tts, const std::vector<llama_token> * all_generated_tokens = nullptr, const std::vector<llama_token> * chunk_generated_tokens = nullptr, int token_index_in_chunk = 0, bool force_no_eos = false, bool is_final_text_chunk = false);
 
-// ==================== TTS Eval 辅助函数声明 ====================
-// 从 omni.cpp 暴露的函数，供 omni-tts-eval.cpp 使用（原 diff-master.patch 内容，
-// 随框架重构重新导出：仅去掉 static，默认参数保留在此声明中）
-bool eval_tokens(struct omni_context* ctx_omni, common_params* params,
-                 std::vector<llama_token> tokens, int n_batch, int * n_past, bool get_emb = false);
-bool eval_tokens_with_hidden(struct omni_context* ctx_omni, common_params* params,
+bool eval_tokens(struct omni_context * ctx_omni, common_params * params,
+                 std::vector<llama_token> tokens, int n_batch, int * n_past,
+                 bool get_emb = false);
+bool eval_tokens_with_hidden(struct omni_context * ctx_omni, common_params * params,
                              std::vector<llama_token> tokens, int n_batch,
                              int * n_past, float *& hidden_states);
-bool tts_emb_text(struct omni_context* ctx_omni, llama_token token_id,
+bool tts_emb_text(struct omni_context * ctx_omni, llama_token token_id,
                   float * embedding_out, int tts_n_embd);
-bool tts_projector_semantic(struct omni_context* ctx_omni, const float * hidden,
+bool tts_projector_semantic(struct omni_context * ctx_omni, const float * hidden,
                             int n_tokens, int llm_n_embd,
                             float * projected, int tts_n_embd);
-void normalize_l2_per_token(float * embeddings, int n_tokens, int n_embd, float eps = 1e-8f);
+void normalize_l2_per_token(float * embeddings, int n_tokens, int n_embd,
+                            float eps = 1e-8f);
 
 // Projector 函数声明（精度验证版本）
 bool projector_init(projector_model & model, const std::string & fname, bool use_cuda);

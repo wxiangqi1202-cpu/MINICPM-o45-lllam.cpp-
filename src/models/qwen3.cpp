@@ -2,6 +2,7 @@
 
 void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    ml.get_key(LLM_KV_NUM_DEEPSTACK_LAYERS, hparams.n_deepstack_layers, false);
     switch (hparams.n_layer) {
         case 28: type = hparams.n_embd == 1024 ? LLM_TYPE_0_6B : LLM_TYPE_1_7B; break;
         case 36: type = hparams.n_embd == 2560 ? LLM_TYPE_4B : LLM_TYPE_8B; break;
@@ -11,7 +12,7 @@ void llama_model_qwen3::load_arch_hparams(llama_model_loader & ml) {
     }
 }
 
-void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
+void llama_model_qwen3::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
@@ -26,6 +27,10 @@ void llama_model_qwen3::load_arch_tensors(llama_model_loader &) {
 
     // output rerank head
     cls_out = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), {n_embd, hparams.n_cls_out}, TENSOR_NOT_REQUIRED);
+
+    // DFlash fc projection (optional, for speculative decoding with hidden states)
+    // TODO: enable when fc projection graph is implemented
+    // dflash_fc = create_tensor("dflash_fc.weight", {n_embd, n_embd}, TENSOR_NOT_REQUIRED);
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -59,6 +64,8 @@ llama_model_qwen3::graph::graph(const llama_model & model, const llm_graph_param
     ggml_tensor * inpL;
 
     inpL = build_inp_embd(model.tok_embd);
+
+    // TODO: DFlash fc projection will be added here when tensor loading is resolved
 
     // inp_pos - contains the positions
     ggml_tensor * inp_pos = build_inp_pos();

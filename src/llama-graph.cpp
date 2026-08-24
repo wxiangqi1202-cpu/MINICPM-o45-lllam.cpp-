@@ -14,10 +14,22 @@
 
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <sstream>
 #include <unordered_set>
+
+static bool use_flash_attn_for_shape(const llama_cparams & cparams, int64_t n_kv) {
+    if (!cparams.flash_attn) {
+        return false;
+    }
+    static const int64_t decode_max_kv = [] {
+        const char * value = std::getenv("LLAMA_FA_DECODE_MAX_KV");
+        return value ? std::strtoll(value, nullptr, 10) : 0;
+    }();
+    return decode_max_kv <= 0 || n_kv <= decode_max_kv;
+}
 
 // dedup helpers
 
@@ -31,7 +43,7 @@ static ggml_tensor * build_attn_inp_kq_mask(
     const auto n_stream = cparams.kv_unified ? 1 : ubatch.n_seqs_unq;
 
     // flash attention requires an f16 mask
-    const auto type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    const auto type = use_flash_attn_for_shape(cparams, n_kv) ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     ggml_tensor * res = ggml_new_tensor_4d(ctx, type, n_kv, n_tokens/n_stream, 1, n_stream);
     ggml_set_input(res);
@@ -2041,7 +2053,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     ggml_tensor * cur;
 
-    const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
+    const int64_t n_kv = kq_mask ? kq_mask->ne[0] : k->ne[1];
+    const bool use_flash_attn = use_flash_attn_for_shape(cparams, n_kv) && kq_b == nullptr;
     if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 

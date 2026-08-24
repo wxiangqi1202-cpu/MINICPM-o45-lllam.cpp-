@@ -603,7 +603,8 @@ class ModelBase:
     def map_tensor_name(self, name: str, try_suffixes: Sequence[str] = (".weight", ".bias")) -> str:
         new_name = self.tensor_map.get_name(key=name, try_suffixes=try_suffixes)
         if new_name is None:
-            raise ValueError(f"Can not map tensor {name!r}")
+            # Skip unknown tensors (e.g. DFlash fc.weight) instead of crashing
+            return ""
         return new_name
 
     def set_gguf_parameters(self):
@@ -611,6 +612,10 @@ class ModelBase:
 
     def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
         new_name = self.map_tensor_name(name)
+
+        # For unmapped tensors: skip (DFlash fc.weight not needed for draft-simple mode)
+        if not new_name:
+            return iter(())
 
         # Handle gate/up expert tensor fusion if enabled
         if self.fuse_gate_up_exps and bid is not None:

@@ -2189,6 +2189,10 @@ void llama_model_free(llama_model * model) {
     delete model;
 }
 
+void llama_model_set_no_logits(llama_model * model, bool no_logits) {
+    model->no_logits = no_logits;
+}
+
 int32_t llama_model_n_ctx_train(const llama_model * model) {
     return model->hparams.n_ctx_train;
 }

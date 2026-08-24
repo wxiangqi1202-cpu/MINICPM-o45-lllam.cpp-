@@ -286,7 +286,7 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
             break;
         }
         // IDLE 帧（轮次已结束、零 TTS token）语义上等价于 LISTEN，不计入 speak
-        const bool really_speaking = r.is_speak && !r.is_idle;
+        const bool really_speaking = r.is_speak;
         (really_speaking ? speak : listen)++;
         sum_decode += r.ms_decode;
         sum_e2e    += r.ms_total;
@@ -298,7 +298,7 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
         fr.t_done_ms    = now_ms();
         fr.ok           = r.ok;
         fr.is_speak     = r.is_speak;
-        fr.is_idle      = r.is_idle;
+        fr.is_idle      = false;
         fr.ms_decode    = r.ms_decode;
         fr.ms_total     = r.ms_total;
         fr.n_past_after = r.n_past_after;
@@ -324,7 +324,7 @@ static void duplex_perf_run(struct omni_context * ctx_omni,
 
         printf("--- Chunk %lld/%d --- decode %.1fms | e2e %.1fms | n_past %d | %s\n",
                (long long)r.user_seq, cnt, r.ms_decode, r.ms_total, r.n_past_after,
-               r.is_idle ? "<|idle|>" : (r.is_speak ? "<|speak|>" : "<|listen|>"));
+               r.is_speak ? "<|speak|>" : "<|listen|>");
     }
 
     if (producer.joinable()) producer.join();

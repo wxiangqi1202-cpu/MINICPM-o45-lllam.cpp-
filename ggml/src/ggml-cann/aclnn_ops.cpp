@@ -56,7 +56,6 @@
 #include <aclnnop/aclnn_index_select.h>
 #include <aclnnop/aclnn_layer_norm.h>
 #include <aclnnop/aclnn_log.h>
-#include <aclnnop/aclnn_lt_scalar.h>
 #include <aclnnop/aclnn_matmul.h>
 #include <aclnnop/aclnn_max_pool.h>
 #include <aclnnop/aclnn_mean.h>
@@ -66,7 +65,7 @@
 #include <aclnnop/aclnn_permute.h>
 #include <aclnnop/aclnn_pow.h>
 #include <aclnnop/aclnn_pow_tensor_tensor.h>
-// #include <aclnnop/aclnn_recurrent_gated_delta_rule.h>  // not available in CANN 25.5.1
+// #include <aclnnop/aclnn_recurrent_gated_delta_rule.h>  // [CANN 8.3 missing]
 #include <aclnnop/aclnn_reduce_sum.h>
 #include <aclnnop/aclnn_reflection_pad1d.h>
 #include <aclnnop/aclnn_repeat.h>
@@ -74,7 +73,7 @@
 #include <aclnnop/aclnn_rms_norm.h>
 #include <aclnnop/aclnn_roll.h>
 #include <aclnnop/aclnn_softmax.h>
-// #include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>  // not available in CANN 25.5.1
+#include <aclnnop/aclnn_softmax_cross_entropy_with_logits.h>
 #include <aclnnop/aclnn_sub.h>
 #include <aclnnop/aclnn_sum.h>
 #include <aclnnop/aclnn_threshold.h>
@@ -508,7 +507,18 @@ void ggml_cann_scale(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     acl_tensor_ptr acl_src = ggml_cann_create_tensor(src);
     acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst);
 
-    GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+    // [NPU 优化] 支持 ggml_scale_bias (bias≠0): 先 Muls(src, scale, dst) 再 Adds(dst, bias, dst)
+    float bias;
+    memcpy(&bias, (const float *) dst->op_params + 1, sizeof(float));
+    if (bias != 0.0f) {
+        GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+        acl_scalar_ptr bias_scalar = ggml_cann_create_scalar(&bias, aclDataType::ACL_FLOAT);
+        float alpha_val = 1.0f;
+        acl_scalar_ptr alpha_scalar = ggml_cann_create_scalar(&alpha_val, aclDataType::ACL_FLOAT);
+        GGML_CANN_CALL_ACLNN_OP(ctx, Adds, acl_dst.get(), bias_scalar.get(), alpha_scalar.get(), acl_dst.get());
+    } else {
+        GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_src.get(), scale.get(), acl_dst.get());
+    }
 }
 
 void ggml_cann_argsort(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
@@ -585,11 +595,68 @@ void ggml_cann_l2_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
 }
 
 void ggml_cann_cross_entropy_loss(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
-    GGML_UNUSED(ctx);
-    GGML_UNUSED(dst);
-    // CANN 25.5.1 does not have aclnnSoftmaxCrossEntropyWithLogits.
-    // This op is only needed for training (finetune), not inference.
-    fprintf(stderr, "[CANN] cross_entropy_loss not supported on this CANN version, skipping\n");
+    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor * src1 = dst->src[1];
+
+    const int64_t nc = src0->ne[0];
+    const int64_t nr = ggml_nrows(src0);
+
+    int64_t logits_ne[] = { nc, nr };
+    size_t  logits_nb[2];
+    logits_nb[0]              = ggml_type_size(src0->type);
+    logits_nb[1]              = logits_nb[0] * logits_ne[0];
+    acl_tensor_ptr acl_logits = ggml_cann_create_tensor(src0->data, ACL_FLOAT, sizeof(float), logits_ne, logits_nb, 2);
+
+    int64_t labels_ne[] = { nc, nr };
+    size_t  labels_nb[2];
+    labels_nb[0]              = ggml_type_size(src1->type);
+    labels_nb[1]              = labels_nb[0] * labels_ne[0];
+    acl_tensor_ptr acl_labels = ggml_cann_create_tensor(src1->data, ACL_FLOAT, sizeof(float), labels_ne, labels_nb, 2);
+
+    size_t               loss_per_sample_type_size = sizeof(float);
+    int64_t              loss_per_sample_n_bytes   = nr * loss_per_sample_type_size;
+    ggml_cann_pool_alloc loss_per_sample_allocator(ctx.pool(), loss_per_sample_n_bytes);
+    void *               loss_per_sample_buffer = loss_per_sample_allocator.get();
+
+    int64_t loss_per_sample_ne[] = { nr };
+    size_t  loss_per_sample_nb[1];
+    loss_per_sample_nb[0] = loss_per_sample_type_size;
+    acl_tensor_ptr acl_loss_per_sample = ggml_cann_create_tensor(
+        loss_per_sample_buffer, ACL_FLOAT, loss_per_sample_type_size, loss_per_sample_ne, loss_per_sample_nb, 1);
+
+    size_t               backprop_n_bytes = nr * nc * sizeof(float);
+    ggml_cann_pool_alloc backprop_allocator(ctx.pool(), backprop_n_bytes);
+    void *               backprop_buffer = backprop_allocator.get();
+    acl_tensor_ptr acl_backprop = ggml_cann_create_tensor(backprop_buffer, ACL_FLOAT, sizeof(float), logits_ne, logits_nb, 2);
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, SoftmaxCrossEntropyWithLogits, acl_logits.get(), acl_labels.get(),
+                            acl_loss_per_sample.get(), acl_backprop.get());
+
+    size_t               total_sum_type_size = sizeof(float);
+    int64_t              total_sum_n_bytes   = 1 * total_sum_type_size;
+    ggml_cann_pool_alloc total_sum_allocator(ctx.pool(), total_sum_n_bytes);
+    void *               total_sum_buffer = total_sum_allocator.get();
+
+    int64_t total_sum_ne[] = { 1 };
+    size_t  total_sum_nb[1];
+    total_sum_nb[0] = total_sum_type_size;
+
+    acl_tensor_ptr acl_total_sum =
+        ggml_cann_create_tensor(total_sum_buffer, ACL_FLOAT, total_sum_type_size, total_sum_ne, total_sum_nb, 1);
+
+    std::vector<int64_t> total_sum_dims    = { 0 };
+    acl_int_array_ptr total_sum_dims_array = ggml_cann_create_int_array(total_sum_dims.data(), total_sum_dims.size());
+    bool              keep_dims            = false;
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, ReduceSum, acl_loss_per_sample.get(), total_sum_dims_array.get(), keep_dims, ACL_FLOAT,
+                            acl_total_sum.get());
+
+    float          value        = 1.0f / static_cast<float>(nr);
+    acl_scalar_ptr scale_factor = ggml_cann_create_scalar(&value, aclDataType::ACL_FLOAT);
+    acl_tensor_ptr acl_dst =
+        ggml_cann_create_tensor(dst->data, ACL_FLOAT, sizeof(float), total_sum_ne, total_sum_nb, 1);
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, Muls, acl_total_sum.get(), scale_factor.get(), acl_dst.get());
 }
 
 void ggml_cann_group_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
@@ -1211,15 +1278,18 @@ static acl_tensor_ptr get_cache_acl_tensor(ggml_backend_cann_context & ctx,
 void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src = dst->src[0];
 
+    using clock = std::chrono::steady_clock;
+    auto t0 = clock::now();
+
     acl_tensor_ptr acl_src = ggml_cann_create_tensor(src);
     acl_tensor_ptr acl_dst = ggml_cann_create_tensor(dst);
+    auto t1 = clock::now();
 
     float eps;
     memcpy(&eps, dst->op_params, sizeof(float));
 
     // build gamma.
     size_t acl_gamma_nb[GGML_MAX_DIMS];
-    // gamma's type is the same with dst.
     acl_gamma_nb[0] = ggml_type_size(dst->type);
     for (int i = 1; i < GGML_MAX_DIMS; i++) {
         acl_gamma_nb[i] = acl_gamma_nb[i - 1] * src->ne[i - 1];
@@ -1233,7 +1303,6 @@ void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     // build rstd.
     int64_t acl_rstd_ne[] = { src->ne[1], src->ne[2], src->ne[3] };
     size_t  acl_rstd_nb[GGML_MAX_DIMS - 1];
-    // rstd will always be F32.
     acl_rstd_nb[0] = sizeof(float);
     for (int i = 1; i < GGML_MAX_DIMS - 1; i++) {
         acl_rstd_nb[i] = acl_rstd_nb[i - 1] * acl_rstd_ne[i - 1];
@@ -1243,8 +1312,24 @@ void ggml_cann_rms_norm(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                              acl_rstd_ne, acl_rstd_nb, GGML_TYPE_F32, GGML_MAX_DIMS - 1,
                              0.0f  // value
         );
+    auto t2 = clock::now();
 
     GGML_CANN_CALL_ACLNN_OP(ctx, RmsNorm, acl_src.get(), acl_gamma.get(), eps, acl_dst.get(), acl_rstd.get());
+    auto t3 = clock::now();
+
+    // [RMS_PROF] 细分计时（前 20 次）
+    {
+        static int _rms_prof = 0;
+        if (_rms_prof < 20) {
+            double ms_create = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            double ms_cache  = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            double ms_aclnn  = std::chrono::duration<double, std::milli>(t3 - t2).count();
+            double ms_total  = std::chrono::duration<double, std::milli>(t3 - t0).count();
+            std::fprintf(stderr, "[RMS_PROF] #%d create=%.2f cache=%.2f aclnn=%.2f total=%.2fms (ne[0]=%lld)\n",
+                         _rms_prof, ms_create, ms_cache, ms_aclnn, ms_total, (long long)src->ne[0]);
+            _rms_prof++;
+        }
+    }
 }
 
 // TODO: performace is low.
@@ -3228,6 +3313,35 @@ void ggml_cann_argmax(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     GGML_CANN_CALL_ACLNN_OP(ctx, ArgMax, acl_src.get(), 3, false, acl_dst.get());
 }
 
+void ggml_cann_conv_2d(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
+    ggml_tensor * weight = dst->src[0];
+    ggml_tensor * input  = dst->src[1];
+
+    const int32_t * params = reinterpret_cast<const int32_t *>(dst->op_params);
+    const int64_t stride_data[] = { params[1], params[0] };
+    const int64_t padding_data[] = { params[3], params[2] };
+    const int64_t dilation_data[] = { params[5], params[4] };
+    const int64_t output_padding_data[] = { 0, 0 };
+
+    acl_tensor_ptr acl_input  = ggml_cann_create_tensor(input, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+    acl_tensor_ptr acl_weight = ggml_cann_create_tensor(weight, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+    acl_tensor_ptr acl_dst    = ggml_cann_create_tensor(dst, nullptr, nullptr, 0, ACL_FORMAT_NCHW);
+
+    acl_int_array_ptr stride = ggml_cann_create_int_array(stride_data, 2);
+    acl_int_array_ptr padding = ggml_cann_create_int_array(padding_data, 2);
+    acl_int_array_ptr dilation = ggml_cann_create_int_array(dilation_data, 2);
+    acl_int_array_ptr output_padding = ggml_cann_create_int_array(output_padding_data, 2);
+
+    int8_t cube_math_type = 0;
+#ifdef ASCEND_310P
+    cube_math_type = 1;
+#endif
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, Convolution, acl_input.get(), acl_weight.get(), nullptr,
+                            stride.get(), padding.get(), dilation.get(), false,
+                            output_padding.get(), 1, acl_dst.get(), cube_math_type);
+}
+
 void ggml_cann_conv_transpose_1d(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * src0 = dst->src[0];
     ggml_tensor * src1 = dst->src[1];
@@ -3914,76 +4028,57 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
             src2_bsnd_ne[0] = D_padded;
         }
 
-        // Step 3: attention mask / position encoding for FusedInferAttentionScoreV2.
-        // Ascend docs:
-        //   - attenMaskOptional: BOOL/INT8/UINT8 hard mask (True/1 = do not attend)
-        //   - pseShiftOptional:  FLOAT16/BFLOAT16 additive position bias (not -Inf masks)
-        // llama.cpp src3 is an additive F16 mask that may mix -Inf (hard mask) with finite
-        // biases (ALiBi / test masks). Split: -Inf -> BOOL attenMask; finite values -> pseShift.
-        acl_tensor_ptr       atten_mask_tensor;
+        // Step 3: create the PSEShift tensor if needed
+        //         this tensor is considered as mask (f16) in the llama.cpp
         acl_tensor_ptr       bcast_pse_tensor;
-        ggml_cann_pool_alloc atten_mask_allocator(ctx.pool());
         ggml_cann_pool_alloc bcast_pse_allocator(ctx.pool());
         if (src3 != nullptr) {
-            // Truncate to current Q length; ACL layout after reverse is [B, N_mask, Q_S, KV_S].
-            int64_t mask_ne[GGML_MAX_DIMS] = {
-                src3->ne[0],  // KV_S
-                src0->ne[1],  // Q_S
-                src3->ne[2],  // mask N (often 1)
+            // Construct the truncated pse tensor (common for prefill/decode)
+            int64_t trunc_pse_ne[GGML_MAX_DIMS] = {
+                src3->ne[0],  // D
+                src0->ne[1],  // S (number of Q tokens)
+                src3->ne[2],  // mask N
                 src3->ne[3]   // B
             };
-            size_t * mask_src_nb = src3->nb;
+            size_t * trunc_pse_nb = src3->nb;
 
             acl_tensor_ptr acl_mask_f16_trunc_tensor = ggml_cann_create_tensor(
-                src3->data, ACL_FLOAT16, sizeof(uint16_t), mask_ne, mask_src_nb, GGML_MAX_DIMS);
+                src3->data, ACL_FLOAT16, sizeof(uint16_t), trunc_pse_ne, trunc_pse_nb, GGML_MAX_DIMS);
 
-            // Contiguous BOOL attenMask: True where additive mask is -Inf / large negative.
-            size_t mask_bool_nb[GGML_MAX_DIMS];
-            mask_bool_nb[0] = sizeof(uint8_t);
-            for (int i = 1; i < GGML_MAX_DIMS; ++i) {
-                mask_bool_nb[i] = mask_bool_nb[i - 1] * (size_t) mask_ne[i - 1];
-            }
-            const int64_t mask_nelems = mask_ne[0] * mask_ne[1] * mask_ne[2] * mask_ne[3];
-            void *        atten_buf   = atten_mask_allocator.alloc((size_t) mask_nelems * sizeof(uint8_t));
-            atten_mask_tensor =
-                ggml_cann_create_tensor(atten_buf, ACL_BOOL, sizeof(uint8_t), mask_ne, mask_bool_nb, GGML_MAX_DIMS);
+            int64_t bcast_pse_ne[GGML_MAX_DIMS];
+            size_t  bcast_pse_nb[GGML_MAX_DIMS];
+            bcast_pse_ne[0] = src3->ne[0];  // D
+            bcast_pse_ne[1] = src0->ne[1];  // S
+            bcast_pse_ne[2] = src0->ne[2];  // N (num_heads)
+            bcast_pse_ne[3] = src3->ne[3];  // B
+            if (maxBias == 0.0f) {
+                // When maxBias == 0.0f, use nb = 0 reduce once repeat (Qwen2)
+                // Construct the bcast tensor (simulate repeat on the head dimension using stride=0)
+                bcast_pse_nb[0] = sizeof(uint16_t);
+                bcast_pse_nb[1] = bcast_pse_nb[0] * bcast_pse_ne[0];
+                bcast_pse_nb[2] = 0;  // <---- the head dimension shares the same data
+                bcast_pse_nb[3] = src3->nb[3];
 
-            float          thresh   = -1.0e4f;
-            acl_scalar_ptr thresh_s = ggml_cann_create_scalar(&thresh, ACL_FLOAT);
-            GGML_CANN_CALL_ACLNN_OP(ctx, LtScalar, acl_mask_f16_trunc_tensor.get(), thresh_s.get(),
-                                    atten_mask_tensor.get());
+                bcast_pse_tensor = ggml_cann_create_tensor(src3->data, ACL_FLOAT16, sizeof(uint16_t), bcast_pse_ne,
+                                                           bcast_pse_nb, GGML_MAX_DIMS);
 
-            // Finite additive bias -> pseShift (broadcast over heads). Never pass -Inf in PSE.
-            int64_t bcast_pse_ne[GGML_MAX_DIMS] = {
-                src3->ne[0],  // KV_S
-                src0->ne[1],  // Q_S
-                src0->ne[2],  // N heads
-                src3->ne[3]   // B
-            };
-            size_t bcast_pse_nb[GGML_MAX_DIMS];
-            bcast_pse_nb[0] = sizeof(uint16_t);
-            for (int i = 1; i < GGML_MAX_DIMS; i++) {
-                bcast_pse_nb[i] = bcast_pse_nb[i - 1] * (size_t) bcast_pse_ne[i - 1];
-            }
+            } else {
+                bcast_pse_nb[0] = sizeof(uint16_t);
+                for (int i = 1; i < GGML_MAX_DIMS; i++) {
+                    bcast_pse_nb[i] = bcast_pse_nb[i - 1] * bcast_pse_ne[i - 1];
+                }
 
-            void * bcast_pse_buffer = bcast_pse_allocator.alloc(
-                (size_t) (bcast_pse_ne[0] * bcast_pse_ne[1] * bcast_pse_ne[2] * bcast_pse_ne[3]) *
-                sizeof(uint16_t));
+                void * bcast_pse_buffer =
+                    bcast_pse_allocator.alloc(ggml_nelements(src3) * src0->ne[2] * sizeof(uint16_t));
 
-            bcast_pse_tensor = ggml_cann_create_tensor(bcast_pse_buffer, ACL_FLOAT16, sizeof(uint16_t),
-                                                       bcast_pse_ne, bcast_pse_nb, GGML_MAX_DIMS);
+                bcast_pse_tensor = ggml_cann_create_tensor(bcast_pse_buffer, ACL_FLOAT16, sizeof(uint16_t),
+                                                           bcast_pse_ne, bcast_pse_nb, GGML_MAX_DIMS);
 
-            int64_t repeats[] = { 1, src0->ne[2], 1, 1 };
-            aclnn_repeat(ctx, acl_mask_f16_trunc_tensor.get(), bcast_pse_tensor.get(), repeats);
+                int64_t repeats[] = { 1, src0->ne[2], 1, 1 };
+                aclnn_repeat(ctx, acl_mask_f16_trunc_tensor.get(), bcast_pse_tensor.get(), repeats);
 
-            float          lo    = -1.0e4f;
-            float          hi    = 1.0e4f;
-            acl_scalar_ptr min_s = ggml_cann_create_scalar(&lo, ACL_FLOAT);
-            acl_scalar_ptr max_s = ggml_cann_create_scalar(&hi, ACL_FLOAT);
-            GGML_CANN_CALL_ACLNN_OP(ctx, Clamp, bcast_pse_tensor.get(), min_s.get(), max_s.get(),
-                                    bcast_pse_tensor.get());
-
-            if (maxBias != 0.0f) {
+                // alibi
+                // Compute the slope if needed. Derived from ggml_cann_softmax().
                 const int64_t        n_heads = src0->ne[2];
                 ggml_cann_pool_alloc slope_allocator(ctx.pool(), n_heads * sizeof(uint16_t));
                 void *               slope_buffer = slope_allocator.get();
@@ -3993,7 +4088,7 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
                 size_t  slope_nb[GGML_MAX_DIMS];
                 slope_nb[0] = sizeof(uint16_t);
                 for (int i = 1; i < GGML_MAX_DIMS; i++) {
-                    slope_nb[i] = slope_nb[i - 1] * (size_t) slope_ne[0];
+                    slope_nb[i] = slope_nb[i - 1] * slope_ne[0];
                 }
 
                 acl_tensor_ptr slope_tensor = ggml_cann_create_tensor(slope_buffer, ACL_FLOAT16, sizeof(uint16_t),
@@ -4013,16 +4108,12 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
         int64_t nextTokens         = 65535;
         char    layout[5]          = { 'B', 'S', 'N', 'D', 0 };
         int64_t sparseMode         = 0;
-        // Q_S>1 + custom attenMask: high-precision + row-invalid fix (bit1), per Ascend docs.
         int64_t innerPrecise       = (src0->ne[1] == 1) ? 0 : 2;
         int64_t blockSize          = 0;
         int64_t antiquantMode      = 0;
         bool    softmaxLseFlag     = false;
         int64_t keyAntiquantMode   = 0;
         int64_t valueAntiquantMode = 0;
-
-        aclTensor * pse_arg  = bcast_pse_tensor.get();
-        aclTensor * mask_arg = atten_mask_tensor.get();
 
         GGML_ASSERT(dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16);
         acl_tensor_ptr       fa_dst_tensor;
@@ -4045,7 +4136,7 @@ void ggml_cann_flash_attn_ext(ggml_backend_cann_context & ctx, ggml_tensor * dst
 
         GGML_CANN_CALL_ACLNN_OP(ctx, FusedInferAttentionScoreV2, acl_q_tensor.get(), acl_k_tensor_list.get(),
                                 acl_v_tensor_list.get(),               // q, k, v
-                                pse_arg, mask_arg,                     // pse, mask
+                                bcast_pse_tensor.get(), nullptr,       // pse, mask
                                 nullptr, nullptr,                      // actSeqLen, actSeqLenkv
                                 nullptr, nullptr,                      // deqScale1, quantScale1
                                 nullptr, nullptr, nullptr,             // deqScale2, quantScale2, quantOffset2
@@ -4400,4 +4491,3 @@ void ggml_cann_gated_linear_attn(ggml_backend_cann_context & ctx, ggml_tensor * 
         }
     }
 }
-

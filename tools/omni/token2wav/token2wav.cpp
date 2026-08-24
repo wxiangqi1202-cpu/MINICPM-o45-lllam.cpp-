@@ -65,19 +65,12 @@ bool Token2WavSession::init_from_prompt_bundle(const std::string & encoder_gguf,
 
 bool Token2WavSession::switch_prompt_bundle(const std::string & prompt_bundle_dir,
                                             int n_timesteps, float temperature) {
-    // 仅更换示例音频：先 reset 流式状态（清 pending + flow-matching/vocoder 缓存），
-    // 再用新的 prompt bundle 重新 start_stream。不重新加载模型。
     reset();
-    Token2Mel::PromptBundle pb;
-    if (!Token2Mel::load_prompt_bundle_dir(prompt_bundle_dir, pb)) {
-        fprintf(stderr, "Token2WavSession: failed to load prompt bundle from %s\n", prompt_bundle_dir.c_str());
+    Token2Mel::PromptBundle prompt;
+    if (!Token2Mel::load_prompt_bundle_dir(prompt_bundle_dir, prompt)) {
         return false;
     }
-    if (!t2w.start_stream_with_prompt(pb, n_timesteps, temperature)) {
-        fprintf(stderr, "Token2WavSession: failed to start stream with new prompt bundle\n");
-        return false;
-    }
-    return true;
+    return t2w.start_stream_with_prompt(prompt, n_timesteps, temperature);
 }
 
 bool Token2WavSession::feed_window(const int32_t *      tokens,
@@ -194,6 +187,27 @@ bool Token2WavSession::feed_tokens(const int32_t *              tokens,
     }
 
     return true;
+}
+
+bool Token2WavSession::set_speaker_embedding(const std::vector<float> & speaker_embedding) {
+    if (speaker_embedding.size() != Token2Mel::kSpkDim) {
+        return false;
+    }
+    pending_.clear();
+    return t2w.set_speaker_embedding(speaker_embedding);
+}
+
+bool Token2WavSession::restart_with_prompt_cache_and_speaker(
+        const std::string & prompt_cache_gguf_path,
+        const std::vector<float> & speaker_embedding) {
+    if (speaker_embedding.size() != Token2Mel::kSpkDim) {
+        return false;
+    }
+    pending_.clear();
+    if (!t2w.start_stream_with_prompt_cache_gguf(prompt_cache_gguf_path)) {
+        return false;
+    }
+    return t2w.set_speaker_embedding(speaker_embedding);
 }
 
 void Token2WavSession::reset() {

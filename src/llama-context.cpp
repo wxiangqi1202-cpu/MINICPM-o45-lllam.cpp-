@@ -2012,7 +2012,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     const auto n_embd     = hparams.n_embd;
     const auto n_embd_out = hparams.n_embd_out();
 
-    bool has_logits        = true;
+    bool has_logits        = !model.no_logits;
     bool has_embd          = cparams.embeddings;
     bool has_embd_pre_norm = cparams.embeddings_pre_norm;
 
@@ -3392,19 +3392,6 @@ llama_context * llama_init_from_model(
     if (params.flash_attn_type != LLAMA_FLASH_ATTN_TYPE_DISABLED && model->arch == LLM_ARCH_GROK) {
         LLAMA_LOG_WARN("%s: flash_attn is not compatible with Grok - forcing off\n", __func__);
         params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-    }
-
-    // CANN (Ascend NPU): the fused attention operator is numerically unstable
-    // on some SOCs under long / multi-image shapes. Force-disable FA on CANN in
-    // AUTO mode; pass --flash-attn on to opt back in.
-    if (params.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO) {
-        for (const auto & dev : model->devices) {
-            if (dev.dev && strncmp(ggml_backend_dev_name(dev.dev), "CANN", 4) == 0) {
-                LLAMA_LOG_WARN("%s: flash_attn is not compatible with CANN - forcing off\n", __func__);
-                params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
-                break;
-            }
-        }
     }
 
     if (model->split_mode() == LLAMA_SPLIT_MODE_TENSOR) {

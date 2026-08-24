@@ -507,6 +507,8 @@ extern "C" {
 
     LLAMA_API void llama_model_free(struct llama_model * model);
 
+    LLAMA_API void llama_model_set_no_logits(struct llama_model * model, bool no_logits);
+
     LLAMA_API struct llama_context * llama_init_from_model(
                      struct llama_model * model,
             struct llama_context_params   params);
