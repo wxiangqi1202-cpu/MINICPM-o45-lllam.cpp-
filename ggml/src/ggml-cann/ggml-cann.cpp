@@ -39,6 +39,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -2364,6 +2365,52 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
     return false;
 }
 
+#ifdef GGML_CANN_T2W_ASCENDC
+static bool ggml_cann_t2w_full_shape(const ggml_tensor * tensor) {
+    return tensor && tensor->type == GGML_TYPE_F32 && tensor->ne[0] == 512 && tensor->ne[1] == 50 &&
+           tensor->ne[2] == 2 && tensor->ne[3] == 1 && ggml_is_contiguous(tensor);
+}
+
+static bool ggml_cann_t2w_param_shape(const ggml_tensor * tensor) {
+    const size_t max_stride_bytes =
+        (static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 512) * sizeof(float);
+    return tensor && tensor->type == GGML_TYPE_F32 && tensor->ne[0] == 512 && tensor->ne[1] == 1 &&
+           tensor->ne[2] == 2 && tensor->ne[3] == 1 && tensor->nb[0] == sizeof(float) &&
+           tensor->nb[2] % sizeof(float) == 0 && tensor->nb[2] <= max_stride_bytes;
+}
+
+static bool ggml_cann_match_t2w_modulate(const ggml_cgraph * cgraph, int node_idx,
+                                         ggml_tensor *& input, ggml_tensor *& scale, ggml_tensor *& shift) {
+    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD })) {
+        return false;
+    }
+    ggml_tensor * mul = cgraph->nodes[node_idx];
+    ggml_tensor * add_input = cgraph->nodes[node_idx + 1];
+    ggml_tensor * add_shift = cgraph->nodes[node_idx + 2];
+    input = ggml_cann_t2w_full_shape(mul->src[0]) ? mul->src[0] : mul->src[1];
+    scale = input == mul->src[0] ? mul->src[1] : mul->src[0];
+    ggml_tensor * repeated_input = add_input->src[0] == mul ? add_input->src[1] : add_input->src[0];
+    shift = add_shift->src[0] == add_input ? add_shift->src[1] : add_shift->src[0];
+    return repeated_input == input && ggml_cann_t2w_full_shape(input) && ggml_cann_t2w_param_shape(scale) &&
+           ggml_cann_t2w_param_shape(shift) && ggml_cann_t2w_full_shape(add_shift);
+}
+
+static bool ggml_cann_match_t2w_gate_residual(const ggml_cgraph * cgraph, int node_idx,
+                                              ggml_tensor *& branch, ggml_tensor *& gate,
+                                              ggml_tensor *& residual) {
+    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_ADD })) {
+        return false;
+    }
+    ggml_tensor * mul = cgraph->nodes[node_idx];
+    ggml_tensor * add = cgraph->nodes[node_idx + 1];
+    branch = ggml_cann_t2w_full_shape(mul->src[0]) ? mul->src[0] : mul->src[1];
+    gate = branch == mul->src[0] ? mul->src[1] : mul->src[0];
+    residual = add->src[0] == mul ? add->src[1] : add->src[0];
+    return ggml_cann_t2w_full_shape(branch) && ggml_cann_t2w_param_shape(gate) &&
+           ggml_cann_t2w_full_shape(residual) && ggml_cann_t2w_full_shape(add);
+}
+#endif
+
 /**
  * @brief Evaluate the computation graph and optionally capture or execute it using CANN graph API.
  *
@@ -2394,6 +2441,9 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     // Only perform the graph execution if CANN graphs are not enabled, or we are capturing the graph.
     // With the use of CANN graphs, the execution will be performed by the graph launch.
     static bool opt_fusion = parse_bool(get_env_as_lowercase("GGML_CANN_OPERATOR_FUSION").value_or(""));
+#ifdef GGML_CANN_T2W_ASCENDC
+    static bool opt_t2w_dit = parse_bool(get_env_as_lowercase("GGML_CANN_T2W_DIT_FUSION").value_or("on"));
+#endif
 
     if (!use_cann_graph || cann_graph_capture_required) {
         // [OP_TYPE_PROF] 按算子类型累计耗时
@@ -2412,6 +2462,26 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
+#ifdef GGML_CANN_T2W_ASCENDC
+                if (opt_t2w_dit) {
+                    ggml_tensor * input = nullptr;
+                    ggml_tensor * scale = nullptr;
+                    ggml_tensor * shift = nullptr;
+                    if (ggml_cann_match_t2w_modulate(cgraph, i, input, scale, shift)) {
+                        ggml_cann_t2w_modulate_f32(*cann_ctx, input, scale, shift, cgraph->nodes[i + 2]);
+                        i += 2;
+                        continue;
+                    }
+                    ggml_tensor * branch = nullptr;
+                    ggml_tensor * gate = nullptr;
+                    ggml_tensor * residual = nullptr;
+                    if (ggml_cann_match_t2w_gate_residual(cgraph, i, branch, gate, residual)) {
+                        ggml_cann_t2w_gate_residual_f32(*cann_ctx, branch, gate, residual, cgraph->nodes[i + 1]);
+                        i++;
+                        continue;
+                    }
+                }
+#endif
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
                     if (do_prof) {
                         auto t0 = std::chrono::steady_clock::now();

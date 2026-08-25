@@ -13,4 +13,5 @@ endif()
 
 ascendc_library(ggml_cann_t2w_kernels STATIC
     im2col_f32.cpp
+    dit_fusion_f32.cpp
 )

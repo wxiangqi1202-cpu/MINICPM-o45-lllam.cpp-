@@ -981,6 +981,19 @@ void ggml_cann_op_norm_mul_add_fused(ggml_backend_cann_context & ctx,
                                      ggml_tensor *               mul_node,
                                      ggml_tensor *               add_node);
 
+#ifdef GGML_CANN_T2W_ASCENDC
+void ggml_cann_t2w_modulate_f32(ggml_backend_cann_context & ctx,
+                                ggml_tensor * input,
+                                ggml_tensor * scale,
+                                ggml_tensor * shift,
+                                ggml_tensor * output);
+void ggml_cann_t2w_gate_residual_f32(ggml_backend_cann_context & ctx,
+                                     ggml_tensor * branch,
+                                     ggml_tensor * gate,
+                                     ggml_tensor * residual,
+                                     ggml_tensor * output);
+#endif
+
 /**
  * @brief   Check whether a tensor is a weight tensor for matrix multiplication.
  *

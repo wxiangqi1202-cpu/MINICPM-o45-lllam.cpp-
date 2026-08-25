@@ -52,7 +52,9 @@
 #include <aclnnop/aclnn_gt_scalar.h>
 #include <aclnnop/aclnn_im2col.h>
 #ifdef GGML_CANN_T2W_ASCENDC
+#include "aclrtlaunch_t2w_gate_residual_f32.h"
 #include "aclrtlaunch_t2w_im2col_f32.h"
+#include "aclrtlaunch_t2w_modulate_f32.h"
 #endif
 #include <aclnnop/aclnn_index_copy.h>
 #include <aclnnop/aclnn_index_fill_tensor.h>
@@ -4469,6 +4471,27 @@ void ggml_cann_op_norm_mul_add_fused(ggml_backend_cann_context & ctx,
     GGML_CANN_CALL_ACLNN_OP(ctx, LayerNorm, acl_input.get(), normalized_shape.get(), acl_weight.get(), acl_bias.get(),
                             eps, acl_output.get(), nullptr, nullptr);
 }
+
+#ifdef GGML_CANN_T2W_ASCENDC
+void ggml_cann_t2w_modulate_f32(ggml_backend_cann_context & ctx,
+                                ggml_tensor * input,
+                                ggml_tensor * scale,
+                                ggml_tensor * shift,
+                                ggml_tensor * output) {
+    ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_modulate_f32)(40, ctx.stream(), input->data, scale->data, shift->data,
+                                                     output->data, scale->nb[2] / sizeof(float),
+                                                     shift->nb[2] / sizeof(float)));
+}
+
+void ggml_cann_t2w_gate_residual_f32(ggml_backend_cann_context & ctx,
+                                     ggml_tensor * branch,
+                                     ggml_tensor * gate,
+                                     ggml_tensor * residual,
+                                     ggml_tensor * output) {
+    ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_gate_residual_f32)(40, ctx.stream(), branch->data, gate->data, residual->data,
+                                                         output->data, gate->nb[2] / sizeof(float)));
+}
+#endif
 
 void ggml_cann_gated_linear_attn(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * k = dst->src[0];
