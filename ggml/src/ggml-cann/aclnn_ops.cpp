@@ -4424,6 +4424,26 @@ void ggml_cann_op_add_rms_norm_fused(ggml_backend_cann_context & ctx,
                             acl_yout.get(), acl_rstd.get(), acl_xout.get());
 }
 
+void ggml_cann_op_norm_mul_add_fused(ggml_backend_cann_context & ctx,
+                                     ggml_tensor *               norm_node,
+                                     ggml_tensor *               mul_node,
+                                     ggml_tensor *               add_node) {
+    ggml_tensor * weight = mul_node->src[0] == norm_node ? mul_node->src[1] : mul_node->src[0];
+    ggml_tensor * bias   = add_node->src[0] == mul_node ? add_node->src[1] : add_node->src[0];
+
+    acl_tensor_ptr acl_input  = ggml_cann_create_tensor(norm_node->src[0]);
+    acl_tensor_ptr acl_weight = ggml_cann_create_tensor(weight, weight->ne, weight->nb, 1);
+    acl_tensor_ptr acl_bias   = ggml_cann_create_tensor(bias, bias->ne, bias->nb, 1);
+    acl_tensor_ptr acl_output = ggml_cann_create_tensor(add_node);
+
+    float eps;
+    memcpy(&eps, norm_node->op_params, sizeof(float));
+    const int64_t normalized_dim = norm_node->ne[0];
+    acl_int_array_ptr normalized_shape = ggml_cann_create_int_array(&normalized_dim, 1);
+    GGML_CANN_CALL_ACLNN_OP(ctx, LayerNorm, acl_input.get(), normalized_shape.get(), acl_weight.get(), acl_bias.get(),
+                            eps, acl_output.get(), nullptr, nullptr);
+}
+
 void ggml_cann_gated_linear_attn(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     ggml_tensor * k = dst->src[0];
     ggml_tensor * v = dst->src[1];

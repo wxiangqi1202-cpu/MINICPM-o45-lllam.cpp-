@@ -2338,6 +2338,29 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
         return true;
     }
 
+    if ((ops.size() == 3) && ops.begin()[0] == GGML_OP_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ADD) {
+        ggml_tensor * norm_node = cgraph->nodes[node_idx];
+        ggml_tensor * mul_node  = cgraph->nodes[node_idx + 1];
+        ggml_tensor * add_node  = cgraph->nodes[node_idx + 2];
+        ggml_tensor * weight    = mul_node->src[0] == norm_node ? mul_node->src[1] : mul_node->src[0];
+        ggml_tensor * bias      = add_node->src[0] == mul_node ? add_node->src[1] : add_node->src[0];
+        if (!weight || !bias || norm_node->type != GGML_TYPE_F32 ||
+            weight->type != norm_node->type || bias->type != norm_node->type || add_node->type != norm_node->type) {
+            return false;
+        }
+        if (!ggml_is_contiguous(weight) || !ggml_is_contiguous(bias) ||
+            weight->ne[0] != norm_node->ne[0] || bias->ne[0] != norm_node->ne[0]) {
+            return false;
+        }
+        for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+            if (weight->ne[dim] != 1 || bias->ne[dim] != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     return false;
 }
 
@@ -2389,6 +2412,19 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
         for (int i = 0; i < cgraph->n_nodes; i++) {
             ggml_tensor * node = cgraph->nodes[i];
             if (opt_fusion) {
+                if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD })) {
+                    if (do_prof) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        ggml_cann_op_norm_mul_add_fused(*cann_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                        auto t1 = std::chrono::steady_clock::now();
+                        op_timings[GGML_OP_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        op_timings[GGML_OP_NORM].count++;
+                    } else {
+                        ggml_cann_op_norm_mul_add_fused(*cann_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                    }
+                    i += 2;
+                    continue;
+                }
                 if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
                     if (do_prof) {
                         auto t0 = std::chrono::steady_clock::now();
