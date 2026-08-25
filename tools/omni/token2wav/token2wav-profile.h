@@ -103,6 +103,9 @@ class Profiler {
 
     void record(const char * stage, double ms, bool is_first_chunk = false) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!measurement_enabled_) {
+            return;
+        }
         Stage & s = get_or_create(stage);
         s.samples_ms.push_back(ms);
         if (is_first_chunk && std::strcmp(stage, "total") == 0) {
@@ -112,6 +115,9 @@ class Profiler {
 
     void add_audio_samples(int64_t n_samples, int32_t sample_rate) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!measurement_enabled_) {
+            return;
+        }
         total_audio_samples_ += n_samples;
         if (sample_rate > 0) {
             sample_rate_ = sample_rate;
@@ -124,6 +130,30 @@ class Profiler {
         init_ms_             = 0.0;
         first_chunk_ms_      = 0.0;
         total_audio_samples_ = 0;
+        sample_rate_         = 0;
+    }
+
+    void reset_measurement() {
+        std::lock_guard<std::mutex> lk(mu_);
+        stages_.clear();
+        first_chunk_ms_      = 0.0;
+        total_audio_samples_ = 0;
+        sample_rate_         = 0;
+    }
+
+    void set_measurement_enabled(bool enabled) {
+        std::lock_guard<std::mutex> lk(mu_);
+        measurement_enabled_ = enabled;
+    }
+
+    bool last_sample(const char * stage, double & ms) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Stage * found = find_stage_(stage);
+        if (!found || found->samples_ms.empty()) {
+            return false;
+        }
+        ms = found->samples_ms.back();
+        return true;
     }
 
     // 注意：percentile 使用线性插值；样本量小（<10）时 p95/p99 意义不大但仍能给出上界
@@ -231,12 +261,13 @@ class Profiler {
         return nullptr;
     }
 
-    std::mutex         mu_;
+    mutable std::mutex mu_;
     std::vector<Stage> stages_;
     double             init_ms_             = 0.0;
     double             first_chunk_ms_      = 0.0;
     int64_t            total_audio_samples_ = 0;
     int32_t            sample_rate_         = 0;
+    bool               measurement_enabled_ = true;
 };
 
 // RAII: 超出作用域时记录一次耗时样本。关闭 profiling 时不会进入 Profiler 内部加锁路径。
@@ -278,6 +309,91 @@ class ScopeTimer {
     bool                                       record_ = true;
     double                                     ms_     = 0.0;
 };
+
+struct WindowResult {
+    std::string run_tag;
+    std::string scenario;
+    std::string kind;
+    std::string input_hash;
+    int64_t     seed          = 0;
+    int64_t     call_id       = 0;
+    int32_t     token_count   = 0;
+    bool        is_final      = false;
+    double      compute_ms    = 0.0;
+    int64_t     audio_samples = 0;
+    int32_t     sample_rate   = 0;
+};
+
+inline void write_json_string_(std::FILE * f, const std::string & value) {
+    std::fputc('"', f);
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"': std::fputs("\\\"", f); break;
+            case '\\': std::fputs("\\\\", f); break;
+            case '\b': std::fputs("\\b", f); break;
+            case '\f': std::fputs("\\f", f); break;
+            case '\n': std::fputs("\\n", f); break;
+            case '\r': std::fputs("\\r", f); break;
+            case '\t': std::fputs("\\t", f); break;
+            default:
+                if (ch < 0x20) {
+                    std::fprintf(f, "\\u%04x", (unsigned int) ch);
+                } else {
+                    std::fputc((int) ch, f);
+                }
+        }
+    }
+    std::fputc('"', f);
+}
+
+inline bool append_window_jsonl(const std::string & path, const WindowResult & result) {
+    if (path.empty()) {
+        return true;
+    }
+    std::FILE * f = std::fopen(path.c_str(), "ab");
+    if (!f) {
+        return false;
+    }
+    std::fputs("{\"run_tag\":", f);
+    write_json_string_(f, result.run_tag);
+    std::fputs(",\"scenario\":", f);
+    write_json_string_(f, result.scenario);
+    std::fputs(",\"kind\":", f);
+    write_json_string_(f, result.kind);
+    std::fputs(",\"input_hash\":", f);
+    write_json_string_(f, result.input_hash);
+    std::fprintf(f,
+                 ",\"seed\":%lld,\"call_id\":%lld,\"token_count\":%d,\"is_final\":%s,"
+                 "\"compute_ms\":%.6f,\"audio_samples\":%lld,\"sample_rate\":%d,\"rtf\":",
+                 (long long) result.seed, (long long) result.call_id, result.token_count,
+                 result.is_final ? "true" : "false", result.compute_ms,
+                 (long long) result.audio_samples, result.sample_rate);
+    if (result.audio_samples > 0 && result.sample_rate > 0) {
+        std::fprintf(f, "%.9f", result.compute_ms * (double) result.sample_rate /
+                                       (1000.0 * (double) result.audio_samples));
+    } else {
+        std::fputs("null", f);
+    }
+    std::fputs("}\n", f);
+    const bool ok = std::fclose(f) == 0;
+    return ok;
+}
+
+inline void reset_measurement() {
+    if (enabled()) {
+        Profiler::instance().reset_measurement();
+    }
+}
+
+inline void set_measurement_enabled(bool enabled_value) {
+    if (enabled()) {
+        Profiler::instance().set_measurement_enabled(enabled_value);
+    }
+}
+
+inline bool last_stage_ms(const char * stage, double & ms) {
+    return enabled() && Profiler::instance().last_sample(stage, ms);
+}
 
 // 便捷函数
 inline void record_init_ms(double ms) {

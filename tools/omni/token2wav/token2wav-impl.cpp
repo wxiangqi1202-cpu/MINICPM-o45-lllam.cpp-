@@ -6806,7 +6806,7 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     }
     {
         static int _voc_sub_count = 0;
-        if (_voc_sub_count < 15) {
+        if (omni::flow::profile::verbose() && _voc_sub_count < 15) {
             std::fprintf(stderr, "[T2W_VOC_SUB] #%d build_alloc=%.2f voc_upload=%.2f voc_compute=%.2fms\n",
                          _voc_sub_count, _voc_build_alloc, _voc_upload, _voc_compute);
             _voc_sub_count++;
@@ -8026,7 +8026,7 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
     }
     {
         static int _t2m_sub_count = 0;
-        if (_t2m_sub_count < 15) {
+        if (omni::flow::profile::verbose() && _t2m_sub_count < 15) {
             std::fprintf(stderr, "[T2W_T2M_SUB] #%d upload=%.2f noise=%.2f compute=%.2fms\n",
                          _t2m_sub_count, _t2m_upload, _t2m_noise, _t2m_compute);
             _t2m_sub_count++;
