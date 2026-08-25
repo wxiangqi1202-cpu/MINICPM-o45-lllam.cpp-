@@ -32,6 +32,7 @@ set(SOC_TYPE_COMPILE_OPTION "ASCEND_${SOC_TYPE_MAJOR_SN}")
 string(TOUPPER ${SOC_TYPE_COMPILE_OPTION} SOC_TYPE_COMPILE_OPTION)
 message(STATUS "CANN: SOC_VERSION =  ${SOC_VERSION}")
 option(USE_ACL_GRAPH "Enable CANN graph execution (ACL graph mode)" OFF)
+option(GGML_CANN_T2W_ASCENDC "Enable AscendC kernels specialized for Token2Wav" OFF)
 
 if(USE_ACL_GRAPH AND (SOC_TYPE_MAJOR_SN STREQUAL "310P" OR SOC_TYPE_COMPILE_OPTION STREQUAL "ASCEND_310P"))
     message(FATAL_ERROR
@@ -72,6 +73,12 @@ if (CANN_INSTALL_DIR)
     target_link_libraries(ggml-cann PRIVATE ${CANN_LIBRARIES})
     target_include_directories(ggml-cann PRIVATE ${CANN_INCLUDE_DIRS})
     target_link_directories(ggml-cann PRIVATE ${CANN_INSTALL_DIR}/lib64)
+
+    if (GGML_CANN_T2W_ASCENDC)
+        add_subdirectory(kernels/t2w)
+        target_compile_definitions(ggml-cann PRIVATE GGML_CANN_T2W_ASCENDC)
+        target_link_libraries(ggml-cann PRIVATE ggml_cann_t2w_kernels)
+    endif()
 
     target_compile_definitions(ggml-cann PRIVATE "-D${SOC_TYPE_COMPILE_OPTION}")
 

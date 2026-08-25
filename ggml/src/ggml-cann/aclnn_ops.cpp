@@ -51,6 +51,9 @@
 #include <aclnnop/aclnn_scatter.h>
 #include <aclnnop/aclnn_gt_scalar.h>
 #include <aclnnop/aclnn_im2col.h>
+#ifdef GGML_CANN_T2W_ASCENDC
+#include "aclrtlaunch_t2w_im2col_f32.h"
+#endif
 #include <aclnnop/aclnn_index_copy.h>
 #include <aclnnop/aclnn_index_fill_tensor.h>
 #include <aclnnop/aclnn_index_select.h>
@@ -1485,6 +1488,29 @@ void ggml_cann_im2col(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
     const int32_t p1    = is_2D ? ((const int32_t *) (dst->op_params))[3] : 1;
     const int32_t d0    = ((const int32_t *) (dst->op_params))[4];
     const int32_t d1    = is_2D ? ((const int32_t *) (dst->op_params))[5] : 1;
+
+#ifdef GGML_CANN_T2W_ASCENDC
+    static const bool t2w_im2col_enabled = parse_bool(get_env_as_lowercase("GGML_CANN_T2W_IM2COL").value_or("on"));
+    const bool t2w_im2col_match = t2w_im2col_enabled && !is_2D && src0->type == GGML_TYPE_F32 &&
+        src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && s0 == 1 && p0 == 0 && d0 == 1 &&
+        src0->ne[0] == 3 && src0->ne[1] == 512 && src1->ne[0] == 52 && src1->ne[1] == 512 &&
+        src1->ne[2] == 2 && src1->ne[3] == 1 && dst->ne[0] == 1536 && dst->ne[1] == 50 &&
+        dst->ne[2] == 2 && dst->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
+    if (t2w_im2col_match) {
+        static const uint32_t block_dim = []() {
+            const char * value = std::getenv("GGML_CANN_T2W_IM2COL_BLOCK_DIM");
+            if (value != nullptr) {
+                const long parsed = std::strtol(value, nullptr, 10);
+                if (parsed > 0 && parsed <= 64) {
+                    return static_cast<uint32_t>(parsed);
+                }
+            }
+            return 40U;
+        }();
+        ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_im2col_f32)(block_dim, ctx.stream(), src1->data, dst->data));
+        return;
+    }
+#endif
 
     const int64_t N  = ne13;
     const int64_t IC = ne12;
