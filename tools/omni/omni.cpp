@@ -4772,7 +4772,13 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
             // ACL Graph 将整个图捕获为 1 次 graph launch，消除 per-op 调度开销。
             // T2W 不与 TTS/LLM 共享设备（CANN0 vs CANN1），无 capture 冲突。
             const char * saved_t2w_acl_graph = getenv("GGML_CANN_ACL_GRAPH");
-            setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+            const char * t2w_acl_graph = getenv("OMNI_T2W_ACL_GRAPH");
+            if (t2w_acl_graph && (strcmp(t2w_acl_graph, "0") == 0 || strcmp(t2w_acl_graph, "off") == 0 ||
+                                  strcmp(t2w_acl_graph, "false") == 0)) {
+                setenv("GGML_CANN_ACL_GRAPH", "off", 1);
+            } else {
+                setenv("GGML_CANN_ACL_GRAPH", "on", 1);
+            }
 
             init_ok = ctx_omni->token2wav_session->init_from_prompt_cache_gguf(
                     encoder_gguf, flow_matching_gguf, flow_extra_gguf, prompt_cache_gguf,
