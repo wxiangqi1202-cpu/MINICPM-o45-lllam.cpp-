@@ -250,3 +250,4 @@ llama_model_llama::graph<embed, logits>::graph(const llama_model & model, const 
 template struct llama_model_llama::graph<false, true>;
 template struct llama_model_llama::graph<true,  true>;
 template struct llama_model_llama::graph<false, false>;
+template struct llama_model_llama::graph<true,  false>;
