@@ -4416,41 +4416,68 @@ void ggml_cann_ssm_conv(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                             groups, acl_y.get(), cubeMathType);
 }
 
+void ggml_cann_op_rms_norm_mul_fused(ggml_backend_cann_context & ctx,
+                                     ggml_tensor *               rms_norm_node,
+                                     ggml_tensor *               mul_node) {
+    ggml_tensor * gamma = mul_node->src[0] == rms_norm_node ? mul_node->src[1] : mul_node->src[0];
+
+    acl_tensor_ptr acl_src   = ggml_cann_create_tensor(rms_norm_node->src[0]);
+    acl_tensor_ptr acl_gamma = ggml_cann_create_tensor(gamma, gamma->ne, gamma->nb, 1);
+    acl_tensor_ptr acl_dst   = ggml_cann_create_tensor(mul_node);
+
+    float eps;
+    memcpy(&eps, rms_norm_node->op_params, sizeof(float));
+
+    int64_t acl_rstd_ne[] = { rms_norm_node->ne[1], rms_norm_node->ne[2], rms_norm_node->ne[3] };
+    size_t  acl_rstd_nb[GGML_MAX_DIMS - 1];
+    acl_rstd_nb[0] = sizeof(float);
+    for (int i = 1; i < GGML_MAX_DIMS - 1; i++) {
+        acl_rstd_nb[i] = acl_rstd_nb[i - 1] * acl_rstd_ne[i - 1];
+    }
+    acl_tensor_ptr acl_rstd =
+        get_cache_acl_tensor(ctx, &ctx.rms_norm_zero_tensor_cache.cache, ctx.rms_norm_zero_tensor_cache.size,
+                             acl_rstd_ne, acl_rstd_nb, GGML_TYPE_F32, GGML_MAX_DIMS - 1, 0.0f);
+
+    GGML_CANN_CALL_ACLNN_OP(ctx, RmsNorm, acl_src.get(), acl_gamma.get(), eps, acl_dst.get(), acl_rstd.get());
+}
+
 void ggml_cann_op_add_rms_norm_fused(ggml_backend_cann_context & ctx,
                                      ggml_tensor *               add_node,
-                                     ggml_tensor *               rms_norm_node) {
+                                     ggml_tensor *               rms_norm_node,
+                                     ggml_tensor *               mul_node) {
     // Get the two input tensors for ADD operation
     ggml_tensor * x1 = add_node->src[0];
     ggml_tensor * x2 = add_node->src[1];
+    ggml_tensor * gamma = mul_node != nullptr ?
+        (mul_node->src[0] == rms_norm_node ? mul_node->src[1] : mul_node->src[0]) : nullptr;
 
     // Create ACL tensors for the two ADD inputs
     acl_tensor_ptr acl_x1 = ggml_cann_create_tensor(x1);
     acl_tensor_ptr acl_x2 = ggml_cann_create_tensor(x2);
+    acl_tensor_ptr acl_gamma;
+    if (gamma != nullptr) {
+        acl_gamma = ggml_cann_create_tensor(gamma, gamma->ne, gamma->nb, 1);
+    } else {
+        size_t acl_gamma_nb[GGML_MAX_DIMS];
+        acl_gamma_nb[0] = ggml_type_size(rms_norm_node->type);
+        for (int i = 1; i < GGML_MAX_DIMS; i++) {
+            acl_gamma_nb[i] = acl_gamma_nb[i - 1] * x1->ne[i - 1];
+        }
+        acl_gamma = get_cache_acl_tensor(
+            ctx, &ctx.rms_norm_one_tensor_cache.cache, ctx.rms_norm_one_tensor_cache.size, x1->ne,
+            acl_gamma_nb, rms_norm_node->type, 1, 1.0f);
+    }
 
     // Get epsilon parameter from rms_norm_tensor
     float eps;
     memcpy(&eps, rms_norm_node->op_params, sizeof(float));
 
-    // Build gamma tensor (RMS normalization scaling factor)
-    // Gamma should match the normalized dimensions (last dimension of x1)
-    size_t acl_gamma_nb[GGML_MAX_DIMS];
-    acl_gamma_nb[0] = ggml_type_size(rms_norm_node->type);
-    for (int i = 1; i < GGML_MAX_DIMS; i++) {
-        acl_gamma_nb[i] = acl_gamma_nb[i - 1] * x1->ne[i - 1];
-    }
-    acl_tensor_ptr acl_gamma =
-        get_cache_acl_tensor(ctx, &ctx.rms_norm_one_tensor_cache.cache, ctx.rms_norm_one_tensor_cache.size, x1->ne,
-                             acl_gamma_nb, rms_norm_node->type,
-                             1,    // dims - only the last dimension
-                             1.0f  // value
-        );
-
     // Build rstdOut tensor (output for normalized standard deviation)
     // Shape should be the dimensions that are NOT normalized
     int64_t acl_rstd_ne[] = { 1, x1->ne[1], x1->ne[2], x1->ne[3] };
-    size_t  acl_rstd_nb[GGML_MAX_DIMS - 1];
+    size_t  acl_rstd_nb[GGML_MAX_DIMS];
     acl_rstd_nb[0] = sizeof(float);
-    for (int i = 1; i < GGML_MAX_DIMS - 1; i++) {
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
         acl_rstd_nb[i] = acl_rstd_nb[i - 1] * acl_rstd_ne[i - 1];
     }
     acl_tensor_ptr acl_rstd =
@@ -4461,8 +4488,8 @@ void ggml_cann_op_add_rms_norm_fused(ggml_backend_cann_context & ctx,
 
     acl_tensor_ptr acl_xout = ggml_cann_create_tensor(add_node);
 
-    // Create yOut tensor (final output after RMS normalization)
-    acl_tensor_ptr acl_yout = ggml_cann_create_tensor(rms_norm_node);
+    // Create yOut tensor (final output after RMS normalization and optional affine scale)
+    acl_tensor_ptr acl_yout = ggml_cann_create_tensor(mul_node != nullptr ? mul_node : rms_norm_node);
 
     // Call fused ADD + RMS_NORM operator
     GGML_CANN_CALL_ACLNN_OP(ctx, AddRmsNorm, acl_x1.get(), acl_x2.get(), acl_gamma.get(),

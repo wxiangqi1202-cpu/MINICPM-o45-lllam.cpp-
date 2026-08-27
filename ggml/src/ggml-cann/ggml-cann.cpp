@@ -2328,6 +2328,52 @@ static bool ggml_cann_can_fuse(const struct ggml_cgraph *          cgraph,
         return false;
     }
 
+    // CANN backend supports folding the affine scale into RMS_NORM.
+    if ((ops.size() == 2) && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
+        ggml_tensor * rms_norm_node = cgraph->nodes[node_idx];
+        ggml_tensor * mul_node = cgraph->nodes[node_idx + 1];
+        if (mul_node->src[0] != rms_norm_node && mul_node->src[1] != rms_norm_node) {
+            return false;
+        }
+        ggml_tensor * gamma = mul_node->src[0] == rms_norm_node ? mul_node->src[1] : mul_node->src[0];
+        if (!gamma || gamma->type != rms_norm_node->type || mul_node->type != rms_norm_node->type ||
+            gamma->data == mul_node->data || !ggml_is_contiguous(gamma) || gamma->ne[0] != rms_norm_node->ne[0]) {
+            return false;
+        }
+        for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+            if (gamma->ne[dim] != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // CANN backend supports fusing ADD + affine RMS_NORM operations.
+    if ((ops.size() == 3) && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_RMS_NORM &&
+        ops.begin()[2] == GGML_OP_MUL) {
+        ggml_tensor * add_node = cgraph->nodes[node_idx];
+        if (add_node->src[0]->ne[0] != add_node->src[1]->ne[0] || add_node->src[0]->ne[1] != add_node->src[1]->ne[1] ||
+            add_node->src[0]->ne[2] != add_node->src[1]->ne[2] || add_node->src[0]->ne[3] != add_node->src[1]->ne[3]) {
+            return false;
+        }
+        ggml_tensor * rms_norm_node = cgraph->nodes[node_idx + 1];
+        ggml_tensor * mul_node = cgraph->nodes[node_idx + 2];
+        if (mul_node->src[0] != rms_norm_node && mul_node->src[1] != rms_norm_node) {
+            return false;
+        }
+        ggml_tensor * gamma = mul_node->src[0] == rms_norm_node ? mul_node->src[1] : mul_node->src[0];
+        if (!gamma || gamma->type != rms_norm_node->type || mul_node->type != rms_norm_node->type ||
+            gamma->data == mul_node->data || !ggml_is_contiguous(gamma) || gamma->ne[0] != rms_norm_node->ne[0]) {
+            return false;
+        }
+        for (int dim = 1; dim < GGML_MAX_DIMS; ++dim) {
+            if (gamma->ne[dim] != 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // CANN backend supports fusing ADD + RMS_NORM operations
     if ((ops.size() == 2) && ops.begin()[0] == GGML_OP_ADD && ops.begin()[1] == GGML_OP_RMS_NORM) {
         ggml_tensor * add_node = cgraph->nodes[node_idx];
@@ -2488,6 +2534,8 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     // Only perform the graph execution if CANN graphs are not enabled, or we are capturing the graph.
     // With the use of CANN graphs, the execution will be performed by the graph launch.
     static bool opt_fusion = parse_bool(get_env_as_lowercase("GGML_CANN_OPERATOR_FUSION").value_or("on"));
+    static bool opt_rms_norm_gamma =
+        parse_bool(get_env_as_lowercase("GGML_CANN_RMS_NORM_GAMMA_FUSION").value_or("on"));
 #ifdef GGML_CANN_T2W_ASCENDC
     static bool opt_t2w_dit = parse_bool(get_env_as_lowercase("GGML_CANN_T2W_DIT_FUSION").value_or("on"));
     static bool opt_t2w_modulate =
@@ -2547,15 +2595,42 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                     i += 2;
                     continue;
                 }
-                if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
+                if (opt_rms_norm_gamma &&
+                    ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL })) {
                     if (do_prof) {
                         auto t0 = std::chrono::steady_clock::now();
-                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
                         auto t1 = std::chrono::steady_clock::now();
                         op_timings[GGML_OP_RMS_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
                         op_timings[GGML_OP_RMS_NORM].count++;
                     } else {
-                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+                    }
+                    i += 2;
+                    continue;
+                }
+                if (opt_rms_norm_gamma && ggml_cann_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+                    if (do_prof) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        ggml_cann_op_rms_norm_mul_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                        auto t1 = std::chrono::steady_clock::now();
+                        op_timings[GGML_OP_RMS_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        op_timings[GGML_OP_RMS_NORM].count++;
+                    } else {
+                        ggml_cann_op_rms_norm_mul_fused(*cann_ctx, node, cgraph->nodes[i + 1]);
+                    }
+                    i++;
+                    continue;
+                }
+                if (ggml_cann_can_fuse(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM })) {
+                    if (do_prof) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1], nullptr);
+                        auto t1 = std::chrono::steady_clock::now();
+                        op_timings[GGML_OP_RMS_NORM].total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+                        op_timings[GGML_OP_RMS_NORM].count++;
+                    } else {
+                        ggml_cann_op_add_rms_norm_fused(*cann_ctx, node, cgraph->nodes[i + 1], nullptr);
                     }
                     i++;
                     continue;

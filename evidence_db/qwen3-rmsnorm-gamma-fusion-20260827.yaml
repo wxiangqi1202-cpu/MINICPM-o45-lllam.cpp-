@@ -1,0 +1,70 @@
+- id: qwen3-rmsnorm-gamma-fusion-20260827
+  phenomenon:
+    signals:
+      - source: native msprof L1, decode KV=256, fusion off
+        content: "RmsNorm 509.934 ms / 4.615%; Mul 330.763 ms / 2.994%; 998396 kernels in five measured ranges"
+      - source: native msprof L1, decode KV=256, fusion off
+        content: "Range wall 11664.780 ms; device busy union 11030.607 ms; device free 634.173 ms"
+    raw_context: "GGML builds affine RMSNorm as RMS_NORM followed by MUL. The CANN RMSNorm wrapper previously supplied an all-ones gamma, leaving the real model gamma to a separate Mul kernel."
+  analysis_path:
+    profiling_ref: /mnt/nvme1/wxq/llm-profiling/20260827_130452/l1-decode-kv256
+    steps:
+      - action: "Traced Qwen3 build_norm and CANN graph fusion dispatch."
+        observation: "Attention, FFN, Q and K normalization all form RMS_NORM -> MUL; residual normalization can form ADD -> RMS_NORM -> MUL."
+        reasoning: "Passing the model weight directly as aclnnRmsNorm/aclnnAddRmsNorm gamma removes an independent Mul without changing graph semantics."
+      - action: "Ran isolated wall-clock A/B with GGML_CANN_RMS_NORM_GAMMA_FUSION off/on."
+        observation: "Prefill P50 improved 1.51%-5.07%; decode P50 improved 1.08%-2.63% except KV512, which was neutral at 0.08%."
+      - action: "Collected isolated L0 and post-change L1 at decode KV=256."
+        observation: "Kernel count fell 998396 -> 905601 (-9.29%); Mul calls fell 116480 -> 23681; range wall fell 11664.780 -> 11227.029 ms (-3.75%)."
+        reasoning: "The removed 92799 Mul calls correspond to approximately 145 affine norm multiplications per decoded token."
+      - action: "Ran three official RTS rounds with fusion off and on on the same commit and topology."
+        observation: "Core RTF median 0.4386 -> 0.4195; worst run 0.4410 -> 0.4270."
+  root_cause:
+    description: "Affine RMSNorm was split into an aclnnRmsNorm call with synthetic unit gamma plus a separate elementwise Mul for the real gamma, creating 145 avoidable kernels per decoded token."
+    bottleneck_type: Compute-Bound
+    evidence: "RMSNorm plus Mul represented 7.61% of pre-change L1 operator time; fusion reduced measured kernel count by 9.29% and official LLM stage RTF."
+  optimization:
+    attempts:
+      - description: "Fuse RMS_NORM -> MUL and ADD -> RMS_NORM -> MUL by passing the real gamma tensor to the CANN fused operators."
+        dimension: eliminate_redundancy
+        implementation_detail: "Added strict contiguous rank-1 gamma/type checks, a dedicated feature flag, and preserved the prior ADD -> RMS_NORM fallback."
+        equivalence_verification:
+          method: "Compared F32 logits, final embeddings, and 32-step decode argmax for empty and KV=256 contexts."
+          metrics:
+            - metric: cosine_similarity
+              threshold: ">= 0.9999"
+              value: "1.0 within floating-point reporting precision"
+            - metric: max_abs_diff
+              threshold: "< 1e-4"
+              value: "0.0"
+            - metric: match_rate
+              threshold: "100%"
+              value: "100%"
+          result: "通过，bit-exact"
+        performance_result:
+          metric: "wall-clock P50 and official RTS"
+          baseline_ref: "/mnt/nvme1/wxq/llm-profiling/20260827_rmsnorm-gamma/wall-clock/off"
+          before: "Official core RTF median 0.4386; LLM prefill 0.0257; LLM decode 0.1537"
+          after: "Official core RTF median 0.4195; LLM prefill 0.0217; LLM decode 0.1430"
+          verdict: accepted
+  final_state:
+    adopted: "CANN affine RMSNorm gamma fusion, guarded by GGML_CANN_RMS_NORM_GAMMA_FUSION"
+    files_modified:
+      - ggml/src/ggml-cann/aclnn_ops.cpp
+      - ggml/src/ggml-cann/aclnn_ops.h
+      - ggml/src/ggml-cann/ggml-cann.cpp
+    end_to_end_before: "Official core RTF median 0.4386, maximum 0.4410"
+    end_to_end_after: "Official core RTF median 0.4195 (-4.35%), maximum 0.4270 (-3.17%)"
+    remaining_bottleneck: "MatMulV2 remains dominant; Cast, attention, KV scatter and RoPE are next."
+    is_terminal: false
+  platform_findings:
+    - "Passing the real affine gamma directly to CANN RMSNorm removes approximately 145 Mul kernels per Qwen3 decode token."
+    - "On CANN 9.1.0-beta.1, AddRmsNorm requires the existing rank-4 rstd descriptor; changing it to rank 3 aborts at runtime."
+  context:
+    hardware: Ascend 910B2
+    cann_version: CANN 9.1.0-beta.1
+    model_arch: Qwen3 8B, F16 weights, F16 KV cache
+    input_spec: "Prefill 1/32/64/128/256/512; 128-token decode after KV depth 1/256/512/1024/2048; official RTS three runs"
+    profiling_level: "wall-clock, L0, L1, official RTS"
+    date: "2026-08-27"
+    notes: "Final accuracy: /mnt/nvme1/wxq/comparison_records/20260827_rmsnorm-gamma-final-v2/comparison.json; official on/off: /mnt/nvme1/wxq/llama-omni-rtf-results/03d26ebf748637f55f3f38725e3578d3d9b03b75"
