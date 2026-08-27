@@ -2012,6 +2012,7 @@ struct voc_hg2_runner {
                                     ggml_tensor *  cache_source_t1_b,
                                     ggml_tensor ** out_wave_t_b,
                                     ggml_tensor ** out_source_t1_b) const;
+    bool warmup_stream_shape(int64_t T_mel, int64_t Tc) const;
     bool voc_hg2_runner_eval(const std::vector<float> & speech_feat_bct,
                              int64_t                    T_mel,
                              std::vector<float> &       out_wave_bt,

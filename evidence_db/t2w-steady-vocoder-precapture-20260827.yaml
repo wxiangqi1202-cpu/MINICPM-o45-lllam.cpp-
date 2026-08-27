@@ -1,0 +1,70 @@
+- id: t2w-steady-vocoder-precapture-20260827
+  phenomenon:
+    signals:
+      - source: run_t2w_standalone.py --scenario steady --runs 5 --warmup 10 --measure 100
+        content: "graph-on baseline: count=500 mean=86.232 ms p50=86.123 ms p95=87.845 ms"
+      - source: run_t2w_standalone.py --scenario turn-sequence --runs 5 --warmup 2 --measure 20
+        content: "first-steady (T_mel=58,Tc=3840): count=100 mean=108.187 ms p50=107.809 ms p95=110.664 ms; repeated-steady: mean=86.333 ms p50=86.070 ms p95=88.394 ms"
+      - source: graph probe --profile 2 --cann-profile verbose
+        content: "(58,3840) first call capture=YES(cold), total=129.527 ms and voc.compute=53.84 ms; repeated call capture=NO(replay), total=87.469 ms and voc.compute=13.03 ms"
+      - source: L0 steady 100-call MSTX range
+        content: "total=8928.690 ms, Computing=8272.230 ms, Free=656.461 ms, device utilization=92.65%"
+      - source: L1 targeted op_summary aggregation
+        content: "899100 kernels in range; kernel total=8119.949 ms; top totals include Transpose=884.701 ms, BatchMatMulV2=750.991 ms, LayerNormV3=736.103 ms, Add=595.121 ms, t2w_im2col_gather_f32=527.203 ms"
+    raw_context: "The vocoder constructs and allocates a fresh ggml graph per call. The CANN backend caches ACL graphs by graph properties, so the first stable (58,3840) shape pays capture cost and later calls replay."
+  analysis_path:
+    profiling_ref: profiling/20260827_npu1_graph_on_l0 and profiling/20260827_npu1_graph_on_l1
+    steps:
+      - action: Parameterized standalone ACL Graph and added per-window shape/substage records.
+        observation: "The original standalone script set OMNI_T2W_ACL_GRAPH=on but left GGML_CANN_ACL_GRAPH=off; mirroring the value enabled graph behavior in the standalone binary."
+        reasoning: "The standalone executable does not execute omni.cpp's environment translation."
+      - action: Aligned vocoder graph keys with CANN capture/replay logs.
+        observation: "The first (58,3840) graph was cold and the immediately repeated identical graph replayed."
+        reasoning: "Only voc.compute changed materially; token2mel and voc.build_alloc remained similar."
+      - action: Precaptured only the stable vocoder key during prompt-cache initialization.
+        observation: "The first production (58,3840) call changed from cold to replay without evicting the Token2Mel graph."
+  root_cause:
+    description: "Each session's first stable vocoder shape (T_mel=58,Tc=3840) incurs one ACL Graph capture during the measured T2W path."
+    bottleneck_type: Execution-Mode
+    evidence: "Cold first-steady was 129.527 ms with voc.compute=53.84 ms; replay was 87.469 ms with voc.compute=13.03 ms."
+  optimization:
+    attempts:
+      - description: Prebuild, allocate, and capture the steady vocoder graph with zero inputs before formal audio output.
+        dimension: reuse_and_precompute
+        implementation_detail: "Added voc_hg2_runner::warmup_stream_shape() and invoked it for (58,3840) from both Token2Wav prompt initialization paths when OMNI_T2W_PRECAPTURE_STEADY=on. The temporary outputs do not update voc_mel_cache_bct_, voc_cache_source_bt1_, voc_Tc_, or voc_speech_cache_bt_."
+        equivalence_verification:
+          method: "Compare deterministic full turn-sequence F32 output and internal checksum against the original f252526 graph-on baseline."
+          metrics:
+            - metric: sha256
+              threshold: exact match
+              value: 71217ffae11594414ec6d4ae63852e17437de2054d4c41ac49862d9390978d55
+            - metric: internal_checksum
+              threshold: exact match
+              value: 68c2b70d6063fc79
+          result: passed bit-exact
+        performance_result:
+          metric: "standalone turn-sequence P50 and first-steady P50"
+          baseline_ref: profiling/20260827_npu1_turn_sequence_graph_on/baseline
+          before: "overall P50=109.811 ms; first-steady P50=107.809 ms; slow first-steady count=100/100"
+          after: "overall P50=96.967 ms; first-steady P50=86.619 ms; slow first-steady count=0/100"
+          verdict: accepted
+  final_state:
+    adopted: "Exact steady vocoder graph precapture enabled by default; OMNI_T2W_PRECAPTURE_STEADY=off provides an explicit rollback."
+    files_modified:
+      - tools/omni/token2wav/token2wav-impl.h
+      - tools/omni/token2wav/token2wav-impl.cpp
+    end_to_end_before: "official 5-run core RTF median=0.4716, worst=0.4748; token2wav stage RTF median=0.1014"
+    end_to_end_after: "official 3-run core RTF median=0.4382, worst=0.4428; token2wav stage RTF median=0.0869"
+    remaining_bottleneck: "Final-window Token2Mel compute remains about 313 ms in the synthetic turn sequence; steady L1 is dominated by Transpose, BatchMatMulV2, LayerNormV3, Add, and im2col kernels."
+    is_terminal: false
+  platform_findings:
+    - "OMNI_T2W_ACL_GRAPH is translated to GGML_CANN_ACL_GRAPH by omni.cpp, but standalone tools must mirror the global variable explicitly."
+    - "ACL Graph cache state is backend-context local; a zero-input capture of the exact (58,3840) vocoder shape makes the first measured steady call replay and remains bit-exact."
+  context:
+    hardware: Ascend 910B2
+    cann_version: CANN 9.1.0-beta.1
+    model_arch: MiniCPM-o Token2Wav (Token2Mel plus HiFiGAN2 vocoder)
+    input_spec: "steady: 28 tokens, 10 warmup + 100 measure, 5 runs; turn-sequence: 20 turns, 5 runs; official RTS: 3 runs, 18 core frames"
+    profiling_level: L0 and L1
+    date: 2026-08-27
+    notes: "Official core-frame T2W distribution changed from baseline n=30 mean=101.243 ms p50=87.150 ms p95=132.300 ms slow>=120 ms: 10, to candidate n=18 mean=87.167 ms p50=86.950 ms p95=89.300 ms slow>=120 ms: 0."

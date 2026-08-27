@@ -6760,6 +6760,17 @@ bool voc_hg2_runner::voc_hg2_runner_build_graph(ggml_context * ctx,
     *out_source_t1_b = source_t1_b;
     return true;
 }
+bool voc_hg2_runner::warmup_stream_shape(int64_t T_mel, int64_t Tc) const {
+    std::vector<float> speech_feat_bct((size_t) (80 * T_mel), 0.0f);
+    std::vector<float> cache_source_bt1((size_t) Tc, 0.0f);
+    std::vector<float> out_wave_bt;
+    std::vector<float> out_source_bt1;
+    int64_t out_T_audio = 0;
+    int64_t out_T_source = 0;
+    return voc_hg2_runner_eval_stream(speech_feat_bct, T_mel, cache_source_bt1, Tc, out_wave_bt, out_T_audio,
+                                      out_source_bt1, out_T_source);
+}
+
 bool voc_hg2_runner::voc_hg2_runner_eval(const std::vector<float> & speech_feat_bct,
                                          int64_t                    T_mel,
                                          std::vector<float> &       out_wave_bt,
@@ -9844,6 +9855,10 @@ bool Token2Wav::start_stream_with_prompt_cache_gguf(const std::string & prompt_c
             "Token2Wav.start_stream_with_prompt_cache_gguf: Token2Mel.start_stream_with_prompt_cache_gguf failed\n");
         return false;
     }
+    if (omni_t2w_env_flag("OMNI_T2W_PRECAPTURE_STEADY", true) && !voc_runner_.warmup_stream_shape(58, 3840)) {
+        LOG_ERROR("Token2Wav.start_stream_with_prompt_cache_gguf: steady vocoder precapture failed\n");
+        return false;
+    }
     return true;
 }
 
@@ -9861,6 +9876,10 @@ bool Token2Wav::start_stream_with_prompt(const Token2Mel::PromptBundle & prompt,
 
     if (!t2m_.start_stream_with_prompt(prompt, n_timesteps, temperature)) {
         LOG_ERROR( "Token2Wav.start_stream_with_prompt: Token2Mel.start_stream_with_prompt failed\n");
+        return false;
+    }
+    if (omni_t2w_env_flag("OMNI_T2W_PRECAPTURE_STEADY", true) && !voc_runner_.warmup_stream_shape(58, 3840)) {
+        LOG_ERROR("Token2Wav.start_stream_with_prompt: steady vocoder precapture failed\n");
         return false;
     }
     return true;
