@@ -54,6 +54,7 @@
 #ifdef GGML_CANN_T2W_ASCENDC
 #include "aclrtlaunch_t2w_gate_residual_f32.h"
 #include "aclrtlaunch_t2w_im2col_f32.h"
+#include "aclrtlaunch_t2w_im2col_gather_f32.h"
 #include "aclrtlaunch_t2w_modulate_f32.h"
 #endif
 #include <aclnnop/aclnn_index_copy.h>
@@ -1499,7 +1500,8 @@ void ggml_cann_im2col(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
         src1->ne[2] == 2 && src1->ne[3] == 1 && dst->ne[0] == 1536 && dst->ne[1] == 50 &&
         dst->ne[2] == 2 && dst->ne[3] == 1 && ggml_is_contiguous(src1) && ggml_is_contiguous(dst);
     if (t2w_im2col_match) {
-        static const uint32_t block_dim = []() {
+        static const bool gather_impl = get_env_as_lowercase("GGML_CANN_T2W_IM2COL_IMPL").value_or("gather") == "gather";
+        static const uint32_t configured_block_dim = []() {
             const char * value = std::getenv("GGML_CANN_T2W_IM2COL_BLOCK_DIM");
             if (value != nullptr) {
                 const long parsed = std::strtol(value, nullptr, 10);
@@ -1507,9 +1509,25 @@ void ggml_cann_im2col(ggml_backend_cann_context & ctx, ggml_tensor * dst) {
                     return static_cast<uint32_t>(parsed);
                 }
             }
-            return 40U;
+            return 0U;
         }();
-        ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_im2col_f32)(block_dim, ctx.stream(), src1->data, dst->data));
+        const uint32_t block_dim = configured_block_dim != 0 ? configured_block_dim : (gather_impl ? 48U : 40U);
+        static const uint32_t channel_tile = []() {
+            const char * value = std::getenv("GGML_CANN_T2W_IM2COL_CHANNEL_TILE");
+            if (value != nullptr) {
+                const long parsed = std::strtol(value, nullptr, 10);
+                if (parsed == 8 || parsed == 16 || parsed == 32) {
+                    return static_cast<uint32_t>(parsed);
+                }
+            }
+            return 32U;
+        }();
+        if (gather_impl) {
+            ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_im2col_gather_f32)(
+                block_dim, ctx.stream(), src1->data, dst->data, channel_tile));
+        } else {
+            ACL_CHECK(ACLRT_LAUNCH_KERNEL(t2w_im2col_f32)(block_dim, ctx.stream(), src1->data, dst->data));
+        }
         return;
     }
 #endif
