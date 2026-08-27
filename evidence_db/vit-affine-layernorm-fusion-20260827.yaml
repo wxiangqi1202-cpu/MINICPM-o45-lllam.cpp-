@@ -1,0 +1,79 @@
+- id: vit-affine-layernorm-fusion-20260827
+  phenomenon:
+    signals:
+      - source: parse_op_statistic
+        content: "LayerNormV3 3480 calls/60 frames; Mul 3480 calls; Add 16860 calls."
+      - source: parse_kernel_details custom aggregation
+        content: "Baseline 1522 kernels/frame, 32.375 ms device busy/frame."
+      - source: official RTF baseline
+        content: "Core RTF median 0.5044; encode RTF median 0.0959; trimmed VPM median 94.508 ms."
+    raw_context: "MiniCPM-o 4.5 VPM has 27 pre-norm ViT blocks and a resampler. Affine normalization is emitted as NORM -> MUL -> ADD."
+  analysis_path:
+    profiling_ref: "/mnt/nvme1/wxq/vpm-profiling/20260827_l1_raw/filtered"
+    steps:
+      - action: "Profile the VPM-only steady region with msprof L0/L1."
+        observation: "MatMul, attention, transpose, add, cast and normalization dominate device time."
+      - action: "Enable the existing NORM+MUL+ADD CANN matcher."
+        observation: "Kernel count fell from 1522 to 1290 per frame; device busy time fell from 32.375 to 31.076 ms per frame."
+      - action: "Run three official RTS evaluations."
+        observation: "Core RTF values were 0.4513, 0.4482 and 0.4670; all reports were score eligible."
+  root_cause:
+    description: "Affine LayerNorm was dispatched as five device kernels per normalization instead of one weighted LayerNorm operation."
+    bottleneck_type: "mixed"
+    evidence: "The fusion removed 232 kernels/frame and 1.299 ms/frame of device busy time."
+  optimization:
+    attempts:
+      - description: "Cache the shape-dependent projector position embedding in the scheduler-owned device allocation."
+        dimension: "reuse_and_precompute"
+        implementation_detail: "Skipped ggml_backend_tensor_set when the cache key and tensor data address matched."
+        equivalence_verification:
+          method: "Compare 262144 float VPM output elements for the same image."
+          metrics:
+            - metric: "max_abs_diff"
+              threshold: "<= 1e-5"
+              value: "0.0"
+          result: "passed"
+        performance_result:
+          metric: "trimmed VPM latency across 240 official frames"
+          baseline_ref: "8ba9fe8 official RTS baseline"
+          before: "median 94.508 ms"
+          after: "median 97.609 ms"
+          verdict: "rejected"
+        failure_reason: "Microbenchmark improved, but two of three full-workload datasets regressed and aggregate VPM latency increased. Change was reverted."
+      - description: "Enable the existing CANN affine LayerNorm graph fusion by default."
+        dimension: "equivalent_substitution"
+        implementation_detail: "Changed GGML_CANN_OPERATOR_FUSION default from disabled to enabled in ggml-cann.cpp."
+        equivalence_verification:
+          method: "Compare VPM output vectors on three distinct images with fusion off/on."
+          metrics:
+            - metric: "max_abs_diff"
+              threshold: "<= 1e-5"
+              value: "0.0 for all three images"
+            - metric: "cosine_similarity"
+              threshold: ">= 0.9999"
+              value: ">= 0.9999999999999998"
+          result: "passed; all three output files were bit-exact"
+        performance_result:
+          metric: "official core RTF median across three runs"
+          baseline_ref: "/mnt/nvme1/wxq/llama-omni-rtf-results/8ba9fe8de0fe15c89b36b423154826fc8e161285/baseline-clean-cann91-20260827"
+          before: "0.5044"
+          after: "0.4513"
+          verdict: "accepted"
+  final_state:
+    adopted: "Enable existing CANN affine LayerNorm fusion by default."
+    files_modified:
+      - "ggml/src/ggml-cann/ggml-cann.cpp"
+    end_to_end_before: "Core RTF median 0.5044"
+    end_to_end_after: "Core RTF median 0.4513 (-10.53%)"
+    remaining_bottleneck: "Attention alignment conversions, FFN/linear fragmentation, and CPU image preprocessing."
+    is_terminal: false
+  platform_findings:
+    - "Affine LayerNorm fusion reduced kernels/frame by 15.24% and device busy time by 4.01%; end-to-end gain was larger because host dispatch also decreased."
+    - "A microbenchmark-only position cache gain did not transfer to the full workload, so full-path validation is mandatory."
+  context:
+    hardware: "Ascend 910B2"
+    cann_version: "CANN 9.1.0-beta.1"
+    model_arch: "MiniCPM-o 4.5 SigLip2 VPM"
+    input_spec: "Official 160-file RTS input manifest; VPM checks use three fixed 540x960 JPEG frames"
+    profiling_level: "L0 and L1"
+    date: "2026-08-27"
