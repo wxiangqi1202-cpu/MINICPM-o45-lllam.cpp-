@@ -2379,20 +2379,67 @@ static bool ggml_cann_t2w_param_shape(const ggml_tensor * tensor) {
            tensor->nb[2] % sizeof(float) == 0 && tensor->nb[2] <= max_stride_bytes;
 }
 
-static bool ggml_cann_match_t2w_modulate(const ggml_cgraph * cgraph, int node_idx,
+static bool ggml_cann_t2w_metadata_op(enum ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE ||
+           op == GGML_OP_TRANSPOSE || op == GGML_OP_NONE;
+}
+
+static bool ggml_cann_t2w_next_compute_node(const ggml_cgraph * cgraph, int start_idx,
+                                            int max_idx, int & node_idx) {
+    for (int index = start_idx; index <= max_idx && index < cgraph->n_nodes; ++index) {
+        const ggml_tensor * node = cgraph->nodes[index];
+        if (!ggml_cann_t2w_metadata_op(node->op)) {
+            node_idx = index;
+            return true;
+        }
+        if (node->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return false;
+        }
+    }
+    return false;
+}
+
+static bool ggml_cann_match_t2w_modulate(const ggml_cgraph * cgraph, int node_idx, int & last_node_idx,
                                          ggml_tensor *& input, ggml_tensor *& scale, ggml_tensor *& shift) {
-    if (!ggml_can_fuse(cgraph, node_idx, { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD })) {
+    constexpr int max_window = 8;
+    if (cgraph->nodes[node_idx]->op != GGML_OP_MUL) {
         return false;
     }
+    int add_input_idx = -1;
+    int add_shift_idx = -1;
+    const int max_idx = std::min(cgraph->n_nodes - 1, node_idx + max_window - 1);
+    if (!ggml_cann_t2w_next_compute_node(cgraph, node_idx + 1, max_idx, add_input_idx) ||
+        cgraph->nodes[add_input_idx]->op != GGML_OP_ADD ||
+        !ggml_cann_t2w_next_compute_node(cgraph, add_input_idx + 1, max_idx, add_shift_idx) ||
+        cgraph->nodes[add_shift_idx]->op != GGML_OP_ADD) {
+        return false;
+    }
+
+    const int node_idxs[] = { node_idx, add_input_idx, add_shift_idx };
+    const enum ggml_op ops[] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_ADD };
+    const int outputs[] = { add_shift_idx };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, node_idxs, 3, ops, outputs, 1)) {
+        return false;
+    }
+
     ggml_tensor * mul = cgraph->nodes[node_idx];
-    ggml_tensor * add_input = cgraph->nodes[node_idx + 1];
-    ggml_tensor * add_shift = cgraph->nodes[node_idx + 2];
+    ggml_tensor * add_input = cgraph->nodes[add_input_idx];
+    ggml_tensor * add_shift = cgraph->nodes[add_shift_idx];
+    if ((add_input->src[0] != mul && add_input->src[1] != mul) ||
+        (add_shift->src[0] != add_input && add_shift->src[1] != add_input)) {
+        return false;
+    }
     input = ggml_cann_t2w_full_shape(mul->src[0]) ? mul->src[0] : mul->src[1];
     scale = input == mul->src[0] ? mul->src[1] : mul->src[0];
     ggml_tensor * repeated_input = add_input->src[0] == mul ? add_input->src[1] : add_input->src[0];
     shift = add_shift->src[0] == add_input ? add_shift->src[1] : add_shift->src[0];
-    return repeated_input == input && ggml_cann_t2w_full_shape(input) && ggml_cann_t2w_param_shape(scale) &&
-           ggml_cann_t2w_param_shape(shift) && ggml_cann_t2w_full_shape(add_shift);
+    if (repeated_input != input || !ggml_cann_t2w_full_shape(input) || !ggml_cann_t2w_param_shape(scale) ||
+        !ggml_cann_t2w_param_shape(shift) || !ggml_cann_t2w_full_shape(mul) ||
+        !ggml_cann_t2w_full_shape(add_input) || !ggml_cann_t2w_full_shape(add_shift)) {
+        return false;
+    }
+    last_node_idx = add_shift_idx;
+    return true;
 }
 
 static bool ggml_cann_match_t2w_gate_residual(const ggml_cgraph * cgraph, int node_idx,
@@ -2443,6 +2490,8 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
     static bool opt_fusion = parse_bool(get_env_as_lowercase("GGML_CANN_OPERATOR_FUSION").value_or(""));
 #ifdef GGML_CANN_T2W_ASCENDC
     static bool opt_t2w_dit = parse_bool(get_env_as_lowercase("GGML_CANN_T2W_DIT_FUSION").value_or("on"));
+    static bool opt_t2w_modulate =
+        parse_bool(get_env_as_lowercase("GGML_CANN_T2W_MODULATE_FUSION").value_or("on"));
 #endif
 
     if (!use_cann_graph || cann_graph_capture_required) {
@@ -2467,9 +2516,12 @@ static void evaluate_and_capture_cann_graph(ggml_backend_cann_context * cann_ctx
                     ggml_tensor * input = nullptr;
                     ggml_tensor * scale = nullptr;
                     ggml_tensor * shift = nullptr;
-                    if (ggml_cann_match_t2w_modulate(cgraph, i, input, scale, shift)) {
-                        ggml_cann_t2w_modulate_f32(*cann_ctx, input, scale, shift, cgraph->nodes[i + 2]);
-                        i += 2;
+                    int modulate_last_node_idx = -1;
+                    if (opt_t2w_modulate && ggml_cann_match_t2w_modulate(
+                            cgraph, i, modulate_last_node_idx, input, scale, shift)) {
+                        ggml_cann_t2w_modulate_f32(*cann_ctx, input, scale, shift,
+                                                   cgraph->nodes[modulate_last_node_idx]);
+                        i = modulate_last_node_idx;
                         continue;
                     }
                     ggml_tensor * branch = nullptr;
