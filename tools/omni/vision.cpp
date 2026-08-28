@@ -204,6 +204,12 @@ struct vision_model {
 
 };
 
+struct vision_pos_embed_entry {
+    ggml_context_ptr context;
+    ggml_backend_buffer_ptr buffer;
+    ggml_tensor * tensor = nullptr;
+};
+
 struct vision_ctx {
     vision_model model;
 
@@ -230,6 +236,7 @@ struct vision_ctx {
     bool batch_encode = false;
 
     std::map<std::array<int, 3>, std::vector<float>> pos_embed_cache;
+    std::map<std::array<int, 3>, std::unique_ptr<vision_pos_embed_entry>> device_pos_embed_cache;
 
     // CoreML / ANE model path
     std::string coreml_model_path;
@@ -278,6 +285,9 @@ struct vision_ctx {
     }
 
     ~vision_ctx() {
+        sched.reset();
+        device_pos_embed_cache.clear();
+        buf.reset();
         ggml_backend_free(backend);
         if (backend != backend_cpu) {
             ggml_backend_free(backend_cpu);
@@ -349,9 +359,16 @@ struct vision_graph {
         // position embeddings for the projector (not for ViT)
         // keep as [n_output_dim, n_pos, 1] even for batch>1, ggml_add broadcasts
         int n_output_dim = vision_n_mmproj_embd(ctx);
-        ggml_tensor * pos_embed = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_output_dim, n_pos, 1);
-        ggml_set_name(pos_embed, "pos_embed");
-        ggml_set_input(pos_embed);
+        const std::array<int, 3> pos_embed_key = {n_output_dim, n_patches_x, n_patches_y};
+        auto device_pos_embed = ctx->device_pos_embed_cache.find(pos_embed_key);
+        ggml_tensor * pos_embed = nullptr;
+        if (!ctx->debug_graph && device_pos_embed != ctx->device_pos_embed_cache.end()) {
+            pos_embed = device_pos_embed->second->tensor;
+        } else {
+            pos_embed = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_output_dim, n_pos, 1);
+            ggml_set_name(pos_embed, "pos_embed");
+            ggml_set_input(pos_embed);
+        }
 
         // for selecting learned pos embd, used by ViT
         struct ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
@@ -2339,6 +2356,44 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
         LOG_INF("%s: batched encoding %d images of size %dx%d\n", __func__, batch_size, ref_nx, ref_ny);
     }
 
+    if (!ctx->debug_graph && ctx->model.model_type == MiniCPM_o) {
+        const auto & hparams = ctx->model.hparams;
+        const int pos_w = imgs.entries[0]->nx / hparams.patch_size;
+        const int pos_h = imgs.entries[0]->ny / hparams.patch_size;
+        const int embed_dim = vision_n_mmproj_embd(ctx);
+        const std::array<int, 3> cache_key = {embed_dim, pos_w, pos_h};
+        if (ctx->device_pos_embed_cache.find(cache_key) == ctx->device_pos_embed_cache.end() &&
+            ctx->device_pos_embed_cache.size() < 8) {
+            auto host_it = ctx->pos_embed_cache.find(cache_key);
+            if (host_it == ctx->pos_embed_cache.end()) {
+                auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
+                std::vector<float> pos_embed((size_t) embed_dim * pos_w * pos_h);
+                for (int i = 0; i < pos_w * pos_h; ++i) {
+                    for (int j = 0; j < embed_dim; ++j) {
+                        pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                    }
+                }
+                host_it = ctx->pos_embed_cache.emplace(cache_key, std::move(pos_embed)).first;
+            }
+            auto entry = std::make_unique<vision_pos_embed_entry>();
+            const size_t metadata_size = 2 * ggml_tensor_overhead();
+            entry->context.reset(ggml_init({metadata_size, nullptr, true}));
+            if (entry->context == nullptr) {
+                LOG_ERR("%s: failed to create positional embedding cache context\n", __func__);
+                return false;
+            }
+            entry->tensor = ggml_new_tensor_3d(entry->context.get(), GGML_TYPE_F32, embed_dim, pos_w * pos_h, 1);
+            ggml_set_name(entry->tensor, "pos_embed_cached");
+            entry->buffer.reset(ggml_backend_alloc_ctx_tensors(entry->context.get(), ctx->backend));
+            if (entry->buffer == nullptr) {
+                LOG_ERR("%s: failed to allocate positional embedding cache buffer\n", __func__);
+                return false;
+            }
+            ggml_backend_tensor_set(entry->tensor, host_it->second.data(), 0, ggml_nbytes(entry->tensor));
+            ctx->device_pos_embed_cache.emplace(cache_key, std::move(entry));
+        }
+    }
+
     // build the inference graph
     const bool profile_verbose = omni_cann_profile_verbose();
     std::chrono::high_resolution_clock::time_point t_build_begin;
@@ -2436,18 +2491,20 @@ bool vision_image_batch_encode(vision_ctx * ctx, const int n_threads, const visi
 
                 int embed_dim = vision_n_mmproj_embd(ctx);
                 const std::array<int, 3> cache_key = {embed_dim, pos_w, pos_h};
-                auto cache_it = ctx->pos_embed_cache.find(cache_key);
-                if (cache_it == ctx->pos_embed_cache.end()) {
-                    auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
-                    std::vector<float> pos_embed(embed_dim * pos_w * pos_h);
-                    for (int i = 0; i < pos_w * pos_h; ++i) {
-                        for (int j = 0; j < embed_dim; ++j) {
-                            pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                if (ctx->debug_graph || ctx->device_pos_embed_cache.find(cache_key) == ctx->device_pos_embed_cache.end()) {
+                    auto cache_it = ctx->pos_embed_cache.find(cache_key);
+                    if (cache_it == ctx->pos_embed_cache.end()) {
+                        auto pos_embed_t = get_2d_sincos_pos_embed(embed_dim, std::make_pair(pos_w, pos_h));
+                        std::vector<float> pos_embed(embed_dim * pos_w * pos_h);
+                        for (int i = 0; i < pos_w * pos_h; ++i) {
+                            for (int j = 0; j < embed_dim; ++j) {
+                                pos_embed[i * embed_dim + j] = pos_embed_t[i][j];
+                            }
                         }
+                        cache_it = ctx->pos_embed_cache.emplace(cache_key, std::move(pos_embed)).first;
                     }
-                    cache_it = ctx->pos_embed_cache.emplace(cache_key, std::move(pos_embed)).first;
+                    set_input_f32("pos_embed", cache_it->second);
                 }
-                set_input_f32("pos_embed", cache_it->second);
             } break;
         case MiniCPM_o_4_6:
             {

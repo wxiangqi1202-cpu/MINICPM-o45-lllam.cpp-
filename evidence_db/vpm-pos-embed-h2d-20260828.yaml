@@ -1,0 +1,111 @@
+- id: vpm-pos-embed-h2d-20260828
+  phenomenon:
+    signals:
+      - source: run_analysis.py L1 with L0 cross-check
+        content: "L0 Total 3983.3ms = Computing 1542.2ms (38.7%) + Free 2441.1ms (61.3%) over 50 encode-only calls"
+      - source: filtered op_statistic.csv
+        content: "50 calls contain 64,500 kernels; MatMulV2 29.96%, FusedInferAttentionScore 16.47%, Transpose 10.24%, Cast 8.93%"
+      - source: filtered trace_view.json
+        content: "Each replay performs four synchronous memcpy calls; the 16 MiB pos_embed H2D commonly costs 27-55ms"
+      - source: segmented benchmark
+        content: "build 0.268ms, alloc 0.393ms, pixel pack/H2D 0.869ms, metadata H2D 2.771ms measured outside profiler; graph compute 61.470ms"
+    raw_context: "The formal overview preserves aspect ratio; the profiled shape was 602x336 rather than a single 448x448 shape. The final cache is keyed by embed_dim, pos_w, and pos_h and capped at eight shapes."
+  analysis_path:
+    profiling_ref: /mnt/nvme1/wxq/vpm-profiling/20260828_122507-a29a6fd-graph
+    steps:
+      - action: Collected wall, L0, and L1 with warmup 10 and measure 50
+        observation: "L0 wall 79.667ms/call, busy 30.844ms/call, free 48.823ms/call, utilization 38.7%"
+        reasoning: Device idle time dominated the remaining latency.
+      - action: Cropped the exact 50-call MSTX range and inspected host API ordering
+        observation: "The measured interval contained 50 aclmdlRIExecuteAsync calls and no capture calls."
+        reasoning: All measured graphs were replayed; repeated cold capture was excluded as the root cause.
+      - action: Traced synchronous memcpy calls to vision_image_batch_encode
+        observation: "pos_embed is host-cached but set_input_f32 uploads embed_dim*pos_w*pos_h F32 values every frame."
+        reasoning: For MiniCPM-o 4.5 this constant is about 16 MiB and does not depend on image contents.
+      - action: Audited graph and buffer ownership
+        observation: "Dynamic graph inputs are scheduler-owned, while model weights are persistent backend tensors."
+        reasoning: A persistent tensor owned by vision_ctx can safely participate as a graph leaf and avoid repeated H2D.
+  root_cause:
+    description: "MiniCPM-o projector positional embeddings depend only on shape, but the hot path uploads the host-cached 16 MiB tensor on every frame through synchronous H2D, creating most of the device-free interval."
+    bottleneck_type: Host-Bound
+    evidence: "L1 showed one large metadata memcpy before every graph replay; removing only that transfer reduced L0 Free by 35.159ms/call while Computing and kernel count stayed constant."
+  optimization:
+    attempts:
+      - description: Cache shape-specific projector positional embeddings as persistent backend tensors
+        dimension: reuse_and_precompute
+        implementation_detail: "tools/omni/vision.cpp stores context+backend buffer+tensor entries in vision_ctx, uses the cached tensor as a graph leaf, caps cache growth at eight shapes, and falls back to the original dynamic input path for debug mode or uncached shapes beyond the cap."
+        equivalence_verification:
+          method: Compare original baseline and candidate 4096x64 F32 embeddings for three official JPEG frames.
+          metrics:
+            - metric: cosine_similarity
+              threshold: ">= 0.9999"
+              value: "1.0 for all three samples"
+            - metric: max_abs_diff
+              threshold: "<= 1e-5"
+              value: "0.0 for all three samples"
+          result: "Passed; all three outputs were bit-exact."
+        performance_result:
+          metric: same-process off/on/off full VPM, 50 calls per phase
+          baseline_ref: Dynamic per-frame pos_embed H2D
+          before: "81.989ms mean (off-1), 81.057ms mean (off-2)"
+          after: "59.397ms mean"
+          verdict: accepted
+      - description: Verify candidate source with L0 profiling
+        dimension: reuse_and_precompute
+        implementation_detail: "Cropped the same 50 encode-only calls before and after."
+        equivalence_verification:
+          method: Reused the bit-exact three-image comparison.
+          result: Passed.
+        performance_result:
+          metric: L0 encode-only wall / Computing / Free / kernel count
+          baseline_ref: Original a29a6fd profile
+          before: "79.667 / 30.844 / 48.823 ms per call; 64,500 kernels"
+          after: "44.176 / 30.512 / 13.664 ms per call; 64,500 kernels"
+          verdict: accepted
+      - description: Run official RTS with the initial independent build
+        dimension: reuse_and_precompute
+        implementation_detail: "The first build was configured with GGML_CANN_T2W_ASCENDC=OFF and SOC_TYPE=Ascend910B, unlike the official baseline build."
+        equivalence_verification:
+          method: Official batch validity and task outputs.
+          result: "RTS validity passed, but the build was not comparable to the official baseline."
+        performance_result:
+          metric: core RTF median / Token2Wav stage RTF median
+          baseline_ref: "Official a29a6fd build with AscendC T2W kernels"
+          before: "official baseline 0.4208 / 0.0878"
+          after: "misconfigured build 0.4304 / 0.1193"
+          verdict: rejected
+        failure_reason: "The independent CMake cache disabled GGML_CANN_T2W_ASCENDC, so Token2Wav used the slower generic path. This was a build configuration error, not VPM/T2W runtime synchronization caused by the positional cache."
+      - description: Rebuild with the official Token2Wav configuration and rerun three official RTS rounds
+        dimension: equivalent_substitution
+        implementation_detail: "Reconfigured build-vpm-opt-cann91 with GGML_CANN_T2W_ASCENDC=ON and SOC_TYPE=Ascend910B2, then aligned the server wrapper environment with rmsnorm-server-wrapper."
+        equivalence_verification:
+          method: Official three-run batch validity and stage decomposition.
+          result: "All validity flags passed in all three runs; Token2Wav returned to the historical level."
+        performance_result:
+          metric: core RTF / encode RTF / Token2Wav RTF medians
+          baseline_ref: "Historical 15-run a29a6fd baseline: 0.4208 / 0.0864 / 0.0878"
+          before: "0.4208 / 0.0864 / 0.0878"
+          after: "0.4133 / 0.0654 / 0.0877; runs 0.4094, 0.4233, 0.4133"
+          verdict: accepted
+  final_state:
+    adopted: "Bounded shape-keyed persistent device positional embedding cache with the official AscendC Token2Wav build configuration, pending user submission approval"
+    files_modified:
+      - tools/omni/vision.cpp
+      - evidence_db/vpm-pos-embed-h2d-20260828.yaml
+    end_to_end_before: "Historical official core RTF median 0.4208; encode 0.0864; Token2Wav 0.0878"
+    end_to_end_after: "Official three-run core RTF median 0.4133; encode 0.0654; Token2Wav 0.0877"
+    remaining_bottleneck: "L0 VPM Computing remains about 30.5ms/call; official llm_prefill and llm_decode variance now dominate run-to-run spread."
+    is_terminal: false
+  platform_findings:
+    - "ACL graph was already stable: the measured interval had 50 replays and zero captures, so persistent graph construction was not the main opportunity."
+    - "A host-cached constant still causes large latency when ggml_backend_tensor_set synchronously reuploads it every replay."
+    - "Disabling GGML_CANN_T2W_ASCENDC raises Token2Wav RTF from about 0.0878 to about 0.119 even when the source commit is unchanged."
+    - "A same-commit control is invalid unless CMake cache and SoC settings match the official build."
+  context:
+    hardware: Ascend 910B2
+    cann_version: CANN 9.1.0-beta.1
+    model_arch: MiniCPM-o 4.5 vision encoder and resampler projector
+    input_spec: "overview-only, max_slice_nums=0, aspect-ratio-preserving shapes, 4096x64 F32 output"
+    profiling_level: L0 and L1
+    date: "2026-08-28"
+    notes: "Daily-Omni smoke produced non-empty answer B. VideoMME smoke returned rc=0 but no answer because ffmpeg failed to initialize its scaling graph with Resource temporarily unavailable; this was unrelated to model execution."
