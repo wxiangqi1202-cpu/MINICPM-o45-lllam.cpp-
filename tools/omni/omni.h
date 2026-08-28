@@ -77,6 +77,12 @@ struct T2WOut {
     bool is_final = false;  // Whether this is the final chunk (turn end)
     bool is_chunk_end = false;  // Whether this is the end of a TTS chunk (flush buffer, but not final)
     int round_idx = -1;  // 🔧 [修复目录同步] 轮次索引，由 TTS 线程设置，T2W 线程使用此值确定输出目录
+    int src_cnt = -1;  // Duplex source frame; immutable across the async pipeline
+    int turn_id = -1;
+    uint64_t producer_seq = 0;
+    int generated_audio_tokens = 0;
+    bool generation_ok = false;
+    uint64_t enqueue_seq = 0;
     std::chrono::steady_clock::time_point enqueue_time = std::chrono::steady_clock::now();
 };
 
@@ -392,6 +398,7 @@ struct omni_context {
     double speak_t2w_ms_acc = 0.0;
     int    speak_timing_index = -1;
     std::atomic<uint64_t> tts_producer_seq{0};
+    std::atomic<uint64_t> t2w_enqueue_seq{0};
 
     // llama inference mutex - 保护 ctx_llama 的推理操作
     std::mutex llama_mtx;
@@ -591,7 +598,11 @@ struct OmniDuplexFrameResult {
     int64_t  user_seq = 0;          // 与 OmniDuplexFrame.user_seq 一致
     int64_t  frame_id = -1;         // 内部分配的递增 id（1, 2, 3, ...）
     bool     ok = false;            // false = prefill 或 decode 失败
-    bool     is_speak = false;      // false = LISTEN，true = SPEAK
+    bool     is_speak = false;      // false = LISTEN，true = SPEAK（含 IDLE，见 is_idle）
+    // 轮次已 turn_eos 结束、本帧零 TTS token 产出。此时 is_speak 仍为 true
+    // （模型没采样出 <|listen|>），但语义上等价于 LISTEN，不应计入 speak 轮次
+    // 或端到端延迟统计。真正"在说话"的判据是 is_speak && !is_idle。
+    bool     is_idle = false;
     std::string text;               // 该帧 SPEAK 时生成的文本片段（已剔除控制 token）
     int      n_past_after = 0;      // 帧处理完成时的 ctx_llama n_past（调试用）
     double   ms_prefill_submit = 0; // push_frame → prefill_worker 完成提交（不等编码）
