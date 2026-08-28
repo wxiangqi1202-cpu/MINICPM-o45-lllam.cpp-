@@ -695,7 +695,7 @@ struct fmCFMCacheHost {
         att.clear();
     }
     bool has_cache() const { return cnn_ne.size() == 4 && att_ne.size() == 4 && !cnn.empty() && !att.empty(); }
-    int64_t att_t_cache() const { return att_ne.size() == 4 ? att_ne[1] : 0; }
+    int64_t att_t_cache() const;
 };
 class fmFlowMatchingGGUFModelLoader {
   public:

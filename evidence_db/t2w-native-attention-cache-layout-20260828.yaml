@@ -1,0 +1,99 @@
+- id: t2w-native-attention-cache-layout-20260828
+  phenomenon:
+    signals:
+      - source: standalone L0/L1 analysis
+        content: "Token2Wav wall mean 90.422ms/window, 8,991 kernels/window, 73.64% shorter than 10us"
+      - source: kernel shape analysis
+        content: "Attention cache/head Transpose, ConcatD and AsStrided total 15.096ms/window"
+      - source: official ca81702 RTS
+        content: "Token2Wav stage RTF median 0.0878 and Core RTF median 0.4141"
+    raw_context: "Legacy cache is [2D,T,H*slots,B]. The accepted native layout is [D,H,T,2B*slots], slot=step*depth+block."
+  analysis_path:
+    profiling_ref: /mnt/nvme1/wxq/fullchain-profiling/20260828_154613-ca81702
+    steps:
+      - action: Exhaustively validate old/native logical coordinates
+        observation: "1,146,880 K/V coordinates passed old slice+permute versus native view+split, with exact old-native-old round trip"
+        reasoning: "The valid mapping is native[d,h,t,slot*2B+kv*B+b] = old[kv*D+d,t,slot*H+h,b]."
+      - action: Validate two complete cache state updates
+        observation: "current+cache concatenation, tree packing, leading-delta trim and copy-back passed for two updates"
+        reasoning: "The logical mapping is valid; all runtime boundaries must use time dim2 and native slot packing consistently."
+      - action: Implement full persistent-session conversion
+        observation: "Initial partial implementation was fast but inaccurate because not all setup_cache/init_from_host_caches boundaries were converted."
+        reasoning: "Both persistent session construction paths and prompt-cache import must share one ABI."
+  root_cause:
+    description: "The legacy cache repeatedly materializes K/V from [2D,T,H*slots,B] into [D,H,T,B] for every attention block and timestep."
+    bottleneck_type: Memory-Bound
+    evidence: "Layout kernels account for 15.096ms/window and the corrected native layout reduces standalone P50 by 6.68%."
+  optimization:
+    attempts:
+      - description: Local K-cache concat/layout custom kernel
+        dimension: equivalent_substitution
+        implementation_detail: "Fused only the fixed-shape K concat and layout path."
+        equivalence_verification:
+          method: Compare standalone F32 output hashes.
+          result: Passed bit-exact.
+        performance_result:
+          metric: standalone mean/P50/P95
+          before: "88.732/88.417/90.500 ms"
+          after: "88.969/88.757/90.638 ms"
+          verdict: rejected
+        failure_reason: "Custom launch and MTE overhead caused 0.27%-0.38% regression."
+      - description: Partial native cache ABI
+        dimension: reuse_and_precompute
+        implementation_detail: "Moved slot packing to native layout but missed persistent prompt-cache/session boundaries."
+        equivalence_verification:
+          method: Compare standalone F32 outputs.
+          metrics:
+            - metric: cosine_similarity
+              threshold: ">=0.9999"
+              value: "0.0392"
+            - metric: max_abs_diff
+              threshold: "<=1e-5"
+              value: "0.9770"
+          result: Failed and reverted.
+        performance_result:
+          metric: standalone P50
+          before: "88.70 ms"
+          after: "80.59 ms"
+          verdict: rejected
+        failure_reason: "Cache ABI was inconsistent across persistent session setup and prompt-cache import."
+      - description: Complete native attention-cache ABI
+        dimension: reuse_and_precompute
+        implementation_detail: "Converts legacy prompt caches in memory, stores persistent estimator cache as [D,H,T,2B*slots], uses native K/V views, packs block/step outputs on dim3, and trims time on dim2. Enabled by default with OMNI_T2W_ATTN_CACHE_NATIVE=0 opt-out; prompt-cache v2 serialization remains legacy layout."
+        equivalence_verification:
+          method: "Synthetic exhaustive mapping, two-update state transition, standalone F32 golden output, and official validity"
+          metrics:
+            - metric: match_rate
+              threshold: "100%"
+              value: "100% over 1,146,880 synthetic coordinates"
+            - metric: max_abs_diff
+              threshold: "0"
+              value: "0; standalone F32 SHA256 identical"
+          result: "Passed bit-exact; all official validity flags true."
+        performance_result:
+          metric: standalone 3x100 mean/P50/P95
+          baseline_ref: legacy cache layout
+          before: "86.735/86.559/88.687 ms"
+          after: "81.194/80.776/83.557 ms"
+          verdict: accepted
+  final_state:
+    adopted: "Complete native attention-cache ABI, enabled by default with an opt-out and legacy prompt-cache serialization"
+    files_modified:
+      - tools/omni/token2wav/token2wav-impl.cpp
+      - tools/omni/token2wav/token2wav-impl.h
+      - evidence_db/t2w-native-attention-cache-layout-20260828.yaml
+    end_to_end_before: "Official Core RTF median 0.4141; Token2Wav RTF median 0.0878"
+    end_to_end_after: "Official Core RTF median 0.4116; Token2Wav RTF median 0.0830"
+    remaining_bottleneck: "LLM Decode remains dominant; official Core gain is partially masked by decode variance."
+    is_terminal: false
+  platform_findings:
+    - "A local custom cache-copy kernel can be slower even when it removes logical materialization."
+    - "Changing a persistent cache layout requires converting every setup, prompt-cache import, trim, copy-back and export boundary."
+    - "Standalone component A/B is required to reveal stable T2W gains hidden by full-chain LLM variance."
+  context:
+    hardware: Ascend 910B2
+    cann_version: CANN 9.1.0-beta.1
+    model_arch: MiniCPM-o 4.5 Token2Wav flow matching attention
+    input_spec: "steady 28-token window, 5 timesteps, 16 blocks, 8 heads, batch 2"
+    profiling_level: L0, L1, standalone 3x100, official RTS 3 runs
+    date: "2026-08-28"
