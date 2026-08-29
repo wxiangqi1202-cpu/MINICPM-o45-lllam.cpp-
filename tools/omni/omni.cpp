@@ -10266,14 +10266,9 @@ static void duplex_encoder_thread_func(omni_context * ctx_omni, common_params * 
         packet->index = req->index;
         packet->timings.index = req->index;
 
-        // Keep the existing duplex vision input sequence, but apply the
-        // selection before VPM so unused image embeddings are never computed.
-        const bool has_img =
-            !req->img_fname.empty() &&
-            ctx_omni->ctx_vision != nullptr &&
-            req->index % 3 == 1;
+        const bool has_img = !req->img_fname.empty() && ctx_omni->ctx_vision != nullptr;
         const bool has_aud = !req->aud_fname.empty() && ctx_omni->ctx_audio != nullptr;
-        packet->timings.vision_expected = has_img;
+        packet->timings.vision_expected = !req->img_fname.empty();
         packet->timings.audio_expected = !req->aud_fname.empty();
         packet->timings.vision_ok = !packet->timings.vision_expected;
         packet->timings.audio_ok = !packet->timings.audio_expected;
@@ -10565,6 +10560,19 @@ static bool duplex_do_prefill_one_fused(omni_context * ctx_omni, common_params *
     bool has_audio  = (n_audio_tokens > 0);
     bool has_vision = !packet->vision_embed.empty();
 
+    // [修复多轮对话] 降低 vision 帧率以平衡音频/视觉比例。
+    // 全双工中每帧 77 tokens（64 vision + 10 audio + 3 special），音频仅占 13%。
+    // 通过每 N 帧才注入一次 vision（其他帧纯音频），让模型有足够的音频上下文来检测语音。
+    // vision_inject_interval=3 表示每 3 帧注入一次 vision（~3fps 输入中实际 1fps vision）。
+    if (has_vision) {
+        static thread_local int vision_frame_counter = 0;
+        const int vision_inject_interval = 3;
+        vision_frame_counter++;
+        if (vision_frame_counter % vision_inject_interval != 1) {
+            has_vision = false;
+        }
+    }
+
     if (ctx_omni->sliding_window_config.mode != "off") {
         sliding_window_register_unit_start(ctx_omni);
     }
@@ -10656,6 +10664,16 @@ static void duplex_do_prefill_one(omni_context * ctx_omni, common_params * param
             ? (int)(packet->audio_embed.size() / hidden_size) : 0;
         bool has_audio  = (n_audio_tokens > 0);
         bool has_vision = !packet->vision_embed.empty();
+
+        // [修复多轮对话] 同 fused 路径：降低 vision 帧率
+        if (has_vision) {
+            static thread_local int vision_frame_counter_fb = 0;
+            const int vision_inject_interval = 3;
+            vision_frame_counter_fb++;
+            if (vision_frame_counter_fb % vision_inject_interval != 1) {
+                has_vision = false;
+            }
+        }
 
         if (has_vision) {
             int n_chunks         = (int)packet->vision_embed.size();
