@@ -3407,10 +3407,27 @@ static ggml_backend_dev_t ggml_backend_cann_reg_get_device(ggml_backend_reg_t re
     return ctx->devices[index];
 }
 
+static int ggml_backend_cann_set_graph_enabled(ggml_backend_t backend, bool enabled) {
+#ifdef USE_ACL_GRAPH
+    if (backend == nullptr || !ggml_backend_is_cann(backend)) {
+        return -1;
+    }
+    auto * ctx = static_cast<ggml_backend_cann_context *>(backend->context);
+    const int previous = ctx->acl_graph_mode ? 1 : 0;
+    ctx->acl_graph_mode = enabled;
+    return previous;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(enabled);
+    return -1;
+#endif
+}
+
 static void * ggml_backend_cann_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
-    GGML_UNUSED(name);
-    // reserved for future use
+    if (strcmp(name, "ggml_backend_cann_set_graph_enabled") == 0) {
+        return (void *) ggml_backend_cann_set_graph_enabled;
+    }
     return nullptr;
 }
 

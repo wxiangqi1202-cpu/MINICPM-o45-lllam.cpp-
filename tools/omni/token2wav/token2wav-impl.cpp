@@ -13,6 +13,7 @@
 // These types are not exposed by the public ggml API; declare them locally
 typedef void (*ggml_backend_cuda_set_allow_batched_add_t)(ggml_backend_t backend, bool allow);
 typedef void (*ggml_backend_cuda_set_disable_graph_t)(ggml_backend_t backend, bool disable);
+typedef int (*ggml_backend_cann_set_graph_enabled_t)(ggml_backend_t backend, bool enabled);
 #include "ggml.h"
 #include "gguf.h"
 #include <chrono>
@@ -120,6 +121,23 @@ static void omni_set_cuda_disable_graph(ggml_backend_t backend, bool disable) {
     if (setter) {
         setter(backend, disable);
     }
+}
+
+static int omni_set_cann_graph_enabled(ggml_backend_t backend, bool enabled) {
+    if (!backend) {
+        return -1;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    if (!dev) {
+        return -1;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+    if (!reg) {
+        return -1;
+    }
+    auto setter = (ggml_backend_cann_set_graph_enabled_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_cann_set_graph_enabled");
+    return setter ? setter(backend, enabled) : -1;
 }
 
 #if ENABLE_STDERR_LOG
@@ -6929,7 +6947,16 @@ bool voc_hg2_runner::voc_hg2_runner_eval_stream(const std::vector<float> & speec
     }
     {
         omni::flow::profile::ScopeTimer _t("voc.compute");
+        const bool disable_dynamic_graph =
+            omni_t2w_env_flag("OMNI_T2W_DISABLE_LAST_GRAPH", true) &&
+            (T_mel != 58 || Tc != 3840);
+        const int previous_cann_graph_mode = disable_dynamic_graph
+            ? omni_set_cann_graph_enabled(model->backend, false)
+            : -1;
         const ggml_status st = ggml_backend_graph_compute(model->backend, gf);
+        if (previous_cann_graph_mode >= 0) {
+            omni_set_cann_graph_enabled(model->backend, previous_cann_graph_mode != 0);
+        }
         if (st != GGML_STATUS_SUCCESS) {
             LOG_ERROR( "voc_hg2_runner_eval_stream: ggml_backend_graph_compute failed\n");
             ggml_free(ctx);
@@ -8150,12 +8177,17 @@ bool flowGGUFModelRunner::inference_chunk(const int32_t *             token_bt,
             const char * e = std::getenv("OMNI_T2W_DISABLE_LAST_GRAPH");
             return !e || std::string(e) != "0"; // default on; "0" to opt out
         }();
+        int previous_cann_graph_mode = -1;
         if (disable_last_graph) {
             omni_set_cuda_disable_graph(loader_.backend(), /*disable=*/true);
+            previous_cann_graph_mode = omni_set_cann_graph_enabled(loader_.backend(), false);
         }
         const ggml_status st = ggml_backend_graph_compute(loader_.backend(), gf);
         if (disable_last_graph) {
             omni_set_cuda_disable_graph(loader_.backend(), /*disable=*/false);
+            if (previous_cann_graph_mode >= 0) {
+                omni_set_cann_graph_enabled(loader_.backend(), previous_cann_graph_mode != 0);
+            }
         }
         if (st != GGML_STATUS_SUCCESS) {
             return false;

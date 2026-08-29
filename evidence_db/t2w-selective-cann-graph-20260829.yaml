@@ -1,0 +1,92 @@
+- id: t2w-selective-cann-graph-20260829
+  phenomenon:
+    signals:
+      - source: clean 41e99dd official RTS, 3 runs
+        content: "Core RTF median 0.3685; Token2Wav stage RTF median 0.0915; Full RTF median 0.4203"
+      - source: clean 41e99dd L0/L1 full-chain profiling
+        content: "Across representative 35/36-chunk runs, cross-device kernel overlap was only 1.9-7.5 ms and aclrtSynchronizeStream occurred 2,839-3,531 times"
+      - source: 41e99dd stage_timing.jsonl
+        content: "T2W dequeue rarely queued useful work: 246/300 dequeues emitted no window, while effective queue depth was at most 2"
+      - source: graph-on official probe before selective fallback
+        content: "Core T2W improved to about 0.083, but one dynamic tail rose from about 175 ms to about 352 ms and Full RTF regressed"
+    raw_context: "Official RTF sums stage durations, so overlap without reducing stage wall time does not improve the score. The useful scheduling change is steady-shape graph replay without dynamic-tail capture."
+  analysis_path:
+    profiling_ref:
+      baseline_l0: /mnt/nvme1/wxq/scheduling-profiling/20260829_0020-41e99dd-l0
+      baseline_l1: /mnt/nvme1/wxq/scheduling-profiling/20260829_0024-41e99dd-l1
+      graph_on_l1: /mnt/nvme1/wxq/scheduling-profiling/20260829_0310-41e99dd-t2w-graph-l1
+      candidate_l0: /mnt/nvme1/wxq/scheduling-profiling/20260829_0340-41e99dd-selective-graph-l0
+    steps:
+      - action: Reprofile the clean 41e99dd final baseline on both NPUs
+        observation: "L0 device overlap was 0-0.14% of aggregate busy time; queue waits for encoder/prefill/effective T2W work were approximately zero under 1 Hz input"
+        reasoning: "Deeper queues cannot lower official RTF for this workload because there is no backlog and official RTF sums stage durations."
+      - action: Enable T2W ACL Graph without dynamic-shape protection
+        observation: "Three official runs gave Core median 0.3558 and T2W median 0.0829, but Full median regressed to 0.4322; tail T2W reached about 352 ms"
+        reasoning: "Steady graph replay is beneficial, but final/dynamic graph capture pollutes the tail path."
+      - action: Trace graph ownership and graph-cache behavior
+        observation: "Token2Mel and vocoder own separate CANN backend instances; acl_graph_mode is per backend, while the LRU key includes graph tensor shapes."
+        reasoning: "A per-backend temporary graph-mode override can bypass capture for dynamic calls without disabling the steady cached graph."
+  root_cause:
+    description: "T2W eager execution pays high host dispatch cost on every steady window, while unconditional graph mode captures dynamic final Token2Mel/vocoder shapes and makes excluded tail work much slower."
+    bottleneck_type: Scheduling-Dispatch
+    evidence: "Naive graph-on improves steady Core T2W by about 8.6 ms/RTF but doubles one tail from roughly 175 ms to 352 ms."
+  optimization:
+    attempts:
+      - description: Move TTS and/or APM between NPU0 and NPU1
+        performance_result:
+          metric: official three-run Core RTF median
+          before: "0.3685"
+          after: "TTS on NPU0: 0.3660; APM on NPU1: 0.3642"
+          verdict: rejected
+        failure_reason: "Improvements were <=1.17%, spread across unrelated stages, and did not show a stable placement-specific effect; user requested stopping placement experiments."
+      - description: Align TTS-to-T2W pushes to the 25+3 window and suppress hot-path diagnostics
+        performance_result:
+          metric: official three-run Core RTF median
+          before: "0.3685"
+          after: "aligned push 0.3670; log/event suppression 0.3684"
+          verdict: rejected
+        failure_reason: "Both were below the 1% gate; empty wakeups are outside the scored T2W compute timer."
+      - description: Enable T2W graph for all shapes
+        performance_result:
+          metric: official three-run Core/Full RTF median
+          before: "0.3685 / 0.4203"
+          after: "0.3558 / 0.4322"
+          verdict: rejected
+        failure_reason: "Core improved, but dynamic final-shape graph capture caused a material Full RTF regression."
+      - description: Replay stable T2W graphs and run final/dynamic shapes eagerly
+        implementation_detail: "Expose a CANN backend-instance graph-mode setter through get_proc_address; preserve and restore the prior mode around Token2Mel final graphs and vocoder shapes other than T_mel=58,Tc=3840."
+        equivalence_verification:
+          method: "Standalone turn-sequence graph-off/on comparison, 3x20 turns plus F32 golden output"
+          metrics:
+            - metric: internal_checksum
+              value: "68c2b70d6063fc79 for both paths"
+            - metric: f32_sha256
+              value: "71217ffae11594414ec6d4ae63852e17437de2054d4c41ac49862d9390978d55 for both paths"
+          result: passed bit-exact
+        performance_result:
+          metric: official RTS, three independent runs
+          baseline_ref: /mnt/nvme1/wxq/scheduling-rtf-results/41e99dd33097f77a5b439c679a808f4e8f13ecd1/scheduling-baseline-3/summary.json
+          before: "Core median/worst 0.3685/0.3764; Full median 0.4203; T2W median 0.0915"
+          after: "Core values 0.3618/0.3595/0.3519, median/worst 0.3595/0.3618; Full median 0.4098; T2W median 0.0825"
+          improvement: "Core 2.44%; Full 2.50%; T2W stage 9.84%"
+          profiling_effect: "Representative L0 runs reduced NPU0 kernel count from 140,601 to 128,728 (-8.45%); graph capture count increased by only 2 per server process instead of 7 with unconditional graph mode."
+          verdict: accepted
+  validation:
+    - "Official RTS: three runs, each with 6 Core frames; all data_valid/realtime_eligible/core_sufficient/score_eligible flags true."
+    - "Daily-Omni smoke: 2/2 valid, 100%; VideoMME smoke: 1/2, both outputs produced."
+    - "Seed-TTS smoke generated 4/4 WAV files; WER 3.463% and SIM 0.746 on the tiny four-item sample, recorded as functionality-only because this sample is too small for the full WER gate."
+    - "Python benchmark unit tests: 14/14 passed."
+  final_state:
+    adopted: "CANN backend-instance selective graph execution for T2W: steady replay, dynamic/final eager"
+    files_modified:
+      - ggml/src/ggml-cann/ggml-cann.cpp
+      - tools/omni/token2wav/token2wav-impl.cpp
+      - evidence_db/t2w-selective-cann-graph-20260829.yaml
+    remaining_bottleneck: "LLM decode remains the largest Core stage at about 0.138 RTF; TTS is about 0.086 and T2W about 0.083."
+    is_terminal: false
+  context:
+    baseline_commit: 41e99dd33097f77a5b439c679a808f4e8f13ecd1
+    hardware: "2x Ascend 910B2"
+    cann_version: CANN 9.1.0-beta.1
+    input_spec: "official three-test-case RTS, 1 Hz, 6 core frames per run"
+    date: "2026-08-29"
