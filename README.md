@@ -1,3 +1,56 @@
+# MiniCPM-o 4.5 Ascend 910B2 优化版
+
+本仓库保存 MiniCPM-o 4.5 在 Ascend 910B2 上的完整可审计优化历史。最终源码与 `/home/wxq/submission-llama/final-packagev8/llama.cpp-omni.zip` 对应的 `6c00aa7` 逐文件一致；主分支在该源码之上仅增加说明文档，不改动推理代码。
+
+## 版本与分支
+
+| 项目 | 内容 |
+|---|---|
+| 官方基线 | `bench/huawei@b06198f4a626da7e56e3735e45e29c4206922c21` |
+| v8 源码提交 | `6c00aa7a5dd8373ed1a5977c5fc0886f432c19ad` |
+| v8 源码分支 | `optimize/rtf-performance` |
+| 文档主分支 | `main` |
+| 第一轮历史 | `legacy/minicpm-llama`，最终提交 `052897e` |
+| 详细优化报告 | [OPTIMIZATION_HISTORY.md](OPTIMIZATION_HISTORY.md) |
+| 性能证据 | [`evidence_db/`](evidence_db/) |
+| 正式评测定义 | [`evaluation/README.md`](evaluation/README.md) |
+
+`optimize/rtf-performance` 在官方基线之上保留 19 个无 merge 的线性优化提交及原始哈希。第一轮历史与官方仓库没有共同 Git 祖先，因此作为独立 legacy 分支保存；第一轮成果通过 `b064a8c` 迁移到官方基线，没有使用伪造 merge、graft 或 replace。
+
+## 最终性能
+
+测试环境为 2×Ascend 910B2、CANN 9.1.0-beta.1、MiniCPM-o 4.5 F16 GGUF：
+
+| 指标 | v8 干净复现 | 历史最佳 A/B |
+|---|---:|---:|
+| Core RTF | `0.3768` | `0.3595` |
+| Full RTF | `0.4453` | `0.4098` |
+| T2W stage RTF | `0.0836` | `0.0825` |
+| SPEAK→WAV | `595.2 ms` | — |
+
+v8 同配置三轮 Core RTF 为 `0.3768–0.3855`。历史最佳 A/B 和干净复现属于不同运行批次，二者处于同一性能档位，但不应混用为同一次测试结果。
+
+## 核心优化
+
+- **TTS**：`head_code` 上 NPU、TTS head 预构建 GGML graph、ACL Graph、Top-25 局部排序、跳过未使用 LM Head、CANN1 放置和异步 drain 状态。
+- **VPM**：Flash Attention、并行 bicubic resize、affine LayerNorm 融合、设备侧 positional embedding 缓存，并在最终版恢复逐帧编码语义。
+- **Token2Wav**：消除 layout copy、AscendC causal-im2col、DiT 边界融合、原生 attention cache、稳态 vocoder 预捕获和选择性 CANN Graph。
+- **LLM/流水线**：RMSNorm gamma 融合、双 NPU 异步流水线、官方帧归属和 RTF 语义对齐、逐阶段性能观测。
+
+## 快速审计
+
+```bash
+git log --oneline b06198f..optimize/rtf-performance
+git merge-base --is-ancestor b06198f optimize/rtf-performance
+git diff --exit-code 6c00aa7 optimize/rtf-performance
+git log --oneline legacy/minicpm-llama
+python3 -m unittest tools.omni.perf.tests.test_run_rtf_benchmark
+```
+
+源码构建、模型准备、双卡环境变量和正式评测方法请参考 [`evaluation/README.md`](evaluation/README.md)、[`SUBMISSION_GUIDE.md`](SUBMISSION_GUIDE.md) 和 [`tools/omni/perf/DUPLEX_PROFILING.md`](tools/omni/perf/DUPLEX_PROFILING.md)。
+
+---
+
 # llama.cpp-omni
 
 **llama.cpp-omni** is a high-performance Omni multimodal inference engine built on [llama.cpp](https://github.com/ggml-org/llama.cpp).
