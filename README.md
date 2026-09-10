@@ -30,12 +30,88 @@
 
 v8 同配置三轮 Core RTF 为 `0.3768–0.3855`。历史最佳 A/B 和干净复现属于不同运行批次，二者处于同一性能档位，但不应混用为同一次测试结果。
 
-## 核心优化
+## 优化过程总览
 
-- **TTS**：`head_code` 上 NPU、TTS head 预构建 GGML graph、ACL Graph、Top-25 局部排序、跳过未使用 LM Head、CANN1 放置和异步 drain 状态。
-- **VPM**：Flash Attention、并行 bicubic resize、affine LayerNorm 融合、设备侧 positional embedding 缓存，并在最终版恢复逐帧编码语义。
-- **Token2Wav**：消除 layout copy、AscendC causal-im2col、DiT 边界融合、原生 attention cache、稳态 vocoder 预捕获和选择性 CANN Graph。
-- **LLM/流水线**：RMSNorm gamma 融合、双 NPU 异步流水线、官方帧归属和 RTF 语义对齐、逐阶段性能观测。
+整体优化分为两轮：
+
+1. **第一轮模块级优化**（`legacy/minicpm-llama`，2026-08-01 至 08-20）：先通过 profiling 找到 CPU fallback、同步传输、图启动和热点算子瓶颈，再完成 TTS/VPM/T2W 的 NPU 化、ACL Graph 和原生 CANN 算子改造。
+2. **第二轮全链路优化**（`b06198f..6c00aa7`，2026-08-24 至 08-29）：将第一轮成果迁移到官方评测基线，继续减少 H2D、layout copy 和小 kernel，增加设备缓存、AscendC 特化、原生 attention cache 与选择性 Graph，并逐提交保存 A/B 性能证据。
+
+### 总体性能提升
+
+| 模块或指标 | 优化前 | 优化后/最佳值 | 提升效果 |
+|---|---:|---:|---:|
+| TTS 阶段耗时 | `310 ms` | `102 ms`，热态均值 `81.29 ms` | 约 `67%` |
+| VPM 阶段耗时 | `232 ms` | `43–63 ms` | 约 `73%–82%` |
+| T2W 阶段耗时 | `272 ms` | `134.23 ms` | 约 `50.7%` |
+| T2W stage RTF | `0.1014` | `0.0825` | 约 `18.6%` |
+| 第二轮 Core RTF | `0.5044` | 历史最佳 `0.3595` | 约 `28.7%` |
+| v8 干净复现 Core RTF | — | `0.3768` | 与历史最佳处于同一档位 |
+
+不同数据来自对应提交的模块微基准、同进程 A/B 或官方 RTF 评测，测试边界不完全相同，因此只在同一行内比较前后值，不跨行叠加百分比。
+
+### TTS 优化过程
+
+| 提交 | 优化动作 | 量化结果 |
+|---|---|---|
+| `181f45b` | 将 `head_code` 的 `6562×768` 矩阵计算由 CPU 移到 CANN，并调整 TTS 设备位置和上下文 | `head_code` 单 token `10.36→0.17 ms`，约 **61 倍加速**；TTS 单 token `20.2→8.9 ms`；26 token `506→315 ms` |
+| `b50cabc` | 图捕获期间使用 `aclrtMemcpyAsync`，预热常用 batch 的 ACL Graph | TTS 单 token `9.3→3.8–4.9 ms`，最高下降约 **58%**；`audio_gen` `250→99–143 ms` |
+| `9fa8dce` | 恢复生产环境 ACL Graph，将 6562 token 全排序改为 Top-25 局部排序 | TTS chunk `245–277→104–114 ms`，热态约 `90 ms` |
+| `cfec446` | 增加模型级 `no_logits`，跳过未使用的 158626 维 LM Head | 图节点 `665→544`；chunk `104–114→83–85 ms` |
+| `f8ca111`、`837c352` | TTS 固定到 CANN1 并调整 `n_ctx`，隔离跨后端 capture 冲突 | 消除 memcpy capture 崩溃，主要改善稳定性 |
+| v8 最终代码 | 保留 TTS head 预构建 GGML graph、CANN1 放置与线程 `processing` drain 状态 | 干净复现 TTS stage RTF `0.0844` |
+
+第一轮 TTS 汇总耗时从 `310 ms` 降至 `102 ms`，下降约 **67%**；后续热态复测均值达到 `81.29 ms`。v8 使用官方 stage RTF 口径，没有记录与第一轮完全相同边界的独立毫秒值。
+
+### VPM 优化过程
+
+| 提交 | 优化动作 | 量化结果 |
+|---|---|---|
+| `d0a6873` | 将手工 `KQ→Softmax→KQV` 替换为 `ggml_flash_attn_ext`，K/V 转 F16，head dimension 72 补齐至 80 | forward `232→203 ms`，下降 **12.5%**；消除约 `1.7 GB` 中间张量 |
+| `a4653aa` | 为 VPM 启用 CANN ACL Graph | `graph_compute` `160→41 ms`，下降 **74%**；总耗时 `232→134 ms`，下降 **42%** |
+| `ec674b9` | 将 ACL Graph 作用域限制在 VPM 后端 | 解决 LLM/TTS 流 capture memcpy 崩溃 |
+| `f769aa1` | 缓存二维 sin/cos position embedding，使用 4 个任务并行 bicubic resize | 均值 `207.04→67.67 ms`，下降 **67.3%**、约 **3.06 倍加速**；embedding bit-exact |
+| `f252526`/`dac9a21` | 在 CANN 后端融合 affine LayerNorm | Core RTF `0.5044→0.4513`，改善 **10.53%**；每帧 kernel `1522→1290` |
+| `ca81702` | 缓存最多 8 种 shape 的设备侧 position embedding，消除每帧约 16 MiB 同步 H2D | Encode RTF `0.0864→0.0654`；Core RTF `0.4208→0.4133`；L0 wall `79.667→44.176 ms` |
+| `6c00aa7` | 回退实验性的编码前 1-in-3 帧过滤，恢复 VPM 逐帧编码 | 保留设备缓存性能，同时恢复官方处理语义 |
+
+v8 same-process VPM 从 `81.989 ms` 降至 `59.397 ms`，与第一轮约 `43–63 ms` 的热态结果基本一致。并行 normalization 曾回退到 `100.24 ms`，因此未进入最终代码。
+
+### Token2Wav 优化过程
+
+| 提交 | 优化动作 | 量化结果 |
+|---|---|---|
+| `ef0f4fe` | 增加算子级 profiling，定位稳态瓶颈 | `MUL_MAT` 约 `0.41 ms×378=155 ms`，占稳态 T2W 约 **67%**；RMSNorm 首次 JIT 约 `1270 ms` |
+| `f2c1063` | 持久化 STFT/正弦常量，删除冗余同步和 cache 导出 | T2W `272→261 ms`，改善约 **4%**；其中跨 session 产生异常音频的 vocoder 常量持久化随后被回退 |
+| `ad6d500` | 用 CANN Muls+Adds 实现带 bias 的 `ggml_scale_bias`，消除 Snake activation 的 54 次 CPU fallback | VOC `114→103 ms`，改善约 **10%** |
+| `7ba48eb` | 为 T2W 启用 ACL Graph | T2M `148→110 ms`，改善 **26%**；总耗时 `272→231 ms`；RTF `0.27→0.23` |
+| `3bf8a23` | 使用 `aclnnConvolution` 原生 Conv2D 替代 HiFi-GAN2 的 Im2col 长链 | vocoder `120.96→15.48 ms`，约 **7.81 倍加速**；T2W `244.66→134.23 ms`，下降 **45.14%**；相关系数 `0.999996`、SNR `51.42 dB` |
+| `9c4a0d4` 至 `8ba9fe8` | 减少 layout copy，引入 910B2 AscendC causal-im2col，融合 DiT 边界并优化 gather/view 匹配 | 构成第二轮 T2W 的算子与数据布局基础 |
+| `03d26eb` | 加载期预捕获稳态 vocoder shape | T2W stage RTF `0.1014→0.0869`；Core RTF `0.4716→0.4382`；首个稳态帧 `129.5→86.6 ms`；慢帧 `100/100→0/100` |
+| `2140570` | 使用原生 attention cache 布局，减少 permute/copy | standalone P50 `86.559→80.776 ms`，改善 **6.68%**；T2W RTF `0.0878→0.0830` |
+| `1c90830` | 仅对稳态 T2W 尾部启用 CANN Graph，动态/final tail 回退 eager | T2W RTF `0.0915→0.0825`，改善 **9.84%**；Core RTF `0.3685→0.3595`；Full RTF `0.4203→0.4098` |
+
+未采用的实验包括：ODE steps `5→3`，因 prompt cache shape 不兼容而无法输出音频；无条件启用完整 T2W Graph，导致 Full RTF `0.4203→0.4322`、尾延迟 `175→352 ms`，最终改为选择性 Graph。
+
+### 第二轮线性提交记录
+
+`optimize/rtf-performance` 在 `b06198f` 上保留 19 个原始提交：
+
+```text
+b064a8c 迁移既有 KerKer 优化到官方基线
+c3f2b08 恢复官方 Server 行为与媒体有效性字段
+3dc1703 增加 Token2Wav benchmark/profiler
+9c4a0d4/44fe8e8/2a4d413/92d57ce/8ba9fe8 T2W 数据布局、AscendC 与融合优化
+f252526 affine LayerNorm 融合默认开启
+03d26eb 稳态 vocoder 图预捕获
+a29a6fd Qwen3 RMSNorm gamma 融合
+ca81702 VPM 设备侧 positional embedding 缓存
+2140570 Token2Wav 原生 attention cache
+1c90830 T2W 尾部选择性 CANN Graph
+6c00aa7 恢复 VPM 逐帧编码，形成 final-packagev8 源码
+```
+
+更完整的逐提交说明、测试口径与代码位置见 [`OPTIMIZATION_HISTORY.md`](OPTIMIZATION_HISTORY.md) 和 [`evidence_db/`](evidence_db/)。
 
 ## 快速审计
 
